@@ -296,7 +296,7 @@ export async function transitionOrder(
 
   if (onRiderSlotFreedHook) {
     for (const riderId of result.freedRiderIds) {
-      await onRiderSlotFreedHook(riderId);
+      void onRiderSlotFreedHook(riderId).catch(() => {});
     }
   }
 

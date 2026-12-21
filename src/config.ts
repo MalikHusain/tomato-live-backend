@@ -48,6 +48,7 @@ const envSchema = z.object({
   OFFLINE_AFTER_SECONDS: z.coerce.number().positive().default(60),
   DISPATCH_CONCURRENCY: z.coerce.number().int().positive().default(10),
   DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
+  DISPATCH_EXCLUSION_COOLDOWN_SECONDS: z.coerce.number().nonnegative().default(5),
 
   LLM_API_KEY: z.string().optional().default(''),
   LLM_MODEL: z.string().default('gemini-2.5-flash'),

@@ -104,7 +104,8 @@ export async function enqueueOfferExpiry(
  * Uses strict lock order: order -> offer -> rider across all transactions to prevent deadlocks.
  */
 export async function attemptDispatchForOrder(
-  orderId: string
+  orderId: string,
+  allowCooldownReset = true
 ): Promise<'offered' | 'not_ready' | 'already_has_live_offer' | 'no_candidates'> {
   const orderRes = await pool.query<{
     id: string;
@@ -113,8 +114,17 @@ export async function attemptDispatchForOrder(
     restaurant_id: string;
     rest_lat: number;
     rest_lng: number;
+    dispatch_exclude_after: Date | null;
+    excluded_riders: string[] | null;
   }>(
-    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, u.lat AS rest_lat, u.lng AS rest_lng
+    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, o.dispatch_exclude_after,
+            u.lat AS rest_lat, u.lng AS rest_lng,
+            ARRAY(
+              SELECT DISTINCT f.rider_id
+              FROM offers f
+              WHERE f.order_id = o.id
+                AND f.created_at >= COALESCE(o.dispatch_exclude_after, '-infinity'::timestamptz)
+            ) AS excluded_riders
      FROM orders o
      JOIN users u ON u.id = o.restaurant_id
      WHERE o.id = $1`,
@@ -126,12 +136,7 @@ export async function attemptDispatchForOrder(
     return 'not_ready';
   }
 
-  // Exclude riders who already received an offer for this order (expired/rejected/live)
-  const offeredRes = await pool.query<{ rider_id: string }>(
-    `SELECT DISTINCT rider_id FROM offers WHERE order_id = $1`,
-    [orderId]
-  );
-  const excludeIds = offeredRes.rows.map((r) => r.rider_id);
+  const excludeIds = ord.excluded_riders ?? [];
   const triedIds = new Set<string>(excludeIds);
 
   const radiusTiers = Array.from(
@@ -142,144 +147,202 @@ export async function attemptDispatchForOrder(
     ])
   );
 
-  for (const radiusKm of radiusTiers) {
-    const candidates = await findNearestRiders({
-      lat: ord.rest_lat,
-      lng: ord.rest_lng,
-      radiusKm,
-      count: 50,
-      excludeIds: Array.from(triedIds),
-    });
+  const tryOfferCandidate = async (candidate: { riderId: string; distanceKm: number }) => {
+    let txOutcome:
+      | { outcome: 'offered'; offer: OfferRow }
+      | { outcome: 'abort' }
+      | { outcome: 'try_next' };
 
-    for (const candidate of candidates) {
-      if (triedIds.has(candidate.riderId)) continue;
-      triedIds.add(candidate.riderId);
-
-      let txOutcome:
-        | { outcome: 'offered'; offer: OfferRow }
-        | { outcome: 'abort' }
-        | { outcome: 'try_next' };
-
-      try {
-        txOutcome = await withTx(async (client) => {
-          // Lock order FIRST (fixed lock order: order -> offer -> rider)
-          const lockedOrderRes = await client.query<{ status: string; rider_id: string | null }>(
-            `SELECT status, rider_id FROM orders WHERE id = $1 FOR UPDATE`,
-            [orderId]
-          );
-          const lockedOrder = lockedOrderRes.rows[0];
-          if (!lockedOrder || lockedOrder.status !== 'READY' || lockedOrder.rider_id !== null) {
-            return { outcome: 'abort' };
-          }
-
-          // Lock any live offer SECOND
-          const liveOfferRes = await client.query<{ id: string }>(
-            `SELECT id FROM offers WHERE order_id = $1 AND status IN ('pending', 'accepted') FOR UPDATE`,
-            [orderId]
-          );
-          if ((liveOfferRes.rowCount ?? 0) > 0) {
-            return { outcome: 'abort' };
-          }
-
-          // Atomic capacity reservation on rider THIRD: DB prevents > capacity
-          const reserveRes = await client.query<{ user_id: string }>(
-            `UPDATE riders
-             SET reserved_slots = reserved_slots + 1
-             WHERE user_id = $1 AND is_online = true AND reserved_slots < capacity
-             RETURNING user_id`,
-            [candidate.riderId]
-          );
-          if ((reserveRes.rowCount ?? 0) === 0) {
-            return { outcome: 'try_next' };
-          }
-
-          const offerInsertRes = await client.query<OfferRow>(
-            `INSERT INTO offers (order_id, rider_id, status, expires_at)
-             VALUES ($1, $2, 'pending', now() + make_interval(secs => $3))
-             RETURNING *`,
-            [orderId, candidate.riderId, config.OFFER_TTL_SECONDS]
-          );
-          const offer = offerInsertRes.rows[0];
-
-          await client.query(
-            `UPDATE orders
-             SET dispatch_attempts = dispatch_attempts + 1, dispatch_state = 'offered'
-             WHERE id = $1`,
-            [orderId]
-          );
-
-          await client.query(
-            `INSERT INTO order_events (order_id, type, from_status, to_status, actor, payload)
-             VALUES ($1, 'OFFER_CREATED', 'READY', 'READY', 'system:dispatch', $2::jsonb)`,
-            [
-              orderId,
-              JSON.stringify({
-                offer_id: offer.id,
-                rider_id: offer.rider_id,
-                expires_at: offer.expires_at.toISOString(),
-                distance_km: candidate.distanceKm,
-              }),
-            ]
-          );
-
-          return { outcome: 'offered', offer };
-        });
-      } catch (err: unknown) {
-        const pgErr = err as { code?: string };
-        // Partial unique index idx_offers_one_live_per_order guarantees at most 1 live offer
-        if (pgErr.code === '23505') {
-          return 'already_has_live_offer';
+    try {
+      txOutcome = await withTx(async (client) => {
+        // Lock order FIRST (fixed lock order: order -> offer -> rider)
+        const lockedOrderRes = await client.query<{ status: string; rider_id: string | null }>(
+          `SELECT status, rider_id FROM orders WHERE id = $1 FOR UPDATE`,
+          [orderId]
+        );
+        const lockedOrder = lockedOrderRes.rows[0];
+        if (!lockedOrder || lockedOrder.status !== 'READY' || lockedOrder.rider_id !== null) {
+          return { outcome: 'abort' };
         }
-        throw err;
-      }
 
-      if (txOutcome.outcome === 'abort') {
-        return 'already_has_live_offer';
-      }
+        // Atomic capacity reservation on rider: DB prevents > capacity
+        const reserveRes = await client.query<{ user_id: string }>(
+          `UPDATE riders
+           SET reserved_slots = reserved_slots + 1
+           WHERE user_id = $1 AND is_online = true AND reserved_slots < capacity
+           RETURNING user_id`,
+          [candidate.riderId]
+        );
+        if ((reserveRes.rowCount ?? 0) === 0) {
+          return { outcome: 'try_next' };
+        }
 
-      if (txOutcome.outcome === 'offered') {
-        const { offer } = txOutcome;
-        const ttlMs = Math.max(200, offer.expires_at.getTime() - Date.now());
-        await enqueueOfferExpiry(offer.id, orderId, ttlMs).catch((err) =>
-          logger.warn({ err, offerId: offer.id }, 'Failed to schedule BullMQ expiry job; sweeper will handle')
+        // Partial unique index idx_offers_one_live_per_order rejects >1 live offer (23505)
+        const offerInsertRes = await client.query<OfferRow>(
+          `INSERT INTO offers (order_id, rider_id, status, expires_at)
+           VALUES ($1, $2, 'pending', now() + make_interval(secs => $3))
+           RETURNING *`,
+          [orderId, candidate.riderId, config.OFFER_TTL_SECONDS]
+        );
+        const offer = offerInsertRes.rows[0];
+
+        await client.query(
+          `UPDATE orders
+           SET dispatch_attempts = dispatch_attempts + 1, dispatch_state = 'offered'
+           WHERE id = $1`,
+          [orderId]
         );
 
-        await publishOrderEvent({
-          type: 'offer',
-          order_id: orderId,
-          at: new Date().toISOString(),
-          data: {
-            offer_id: offer.id,
-            rider_id: offer.rider_id,
-            expires_at: offer.expires_at.toISOString(),
-          },
-        });
-
-        await redis
-          .publish(
-            `rider:events:${offer.rider_id}`,
+        await client.query(
+          `INSERT INTO order_events (order_id, type, from_status, to_status, actor, payload)
+           VALUES ($1, 'OFFER_CREATED', 'READY', 'READY', 'system:dispatch', $2::jsonb)`,
+          [
+            orderId,
             JSON.stringify({
-              type: 'offer',
               offer_id: offer.id,
-              order_id: orderId,
+              rider_id: offer.rider_id,
               expires_at: offer.expires_at.toISOString(),
-            })
-          )
-          .catch(() => {});
+              distance_km: candidate.distanceKm,
+            }),
+          ]
+        );
 
-        return 'offered';
+        return { outcome: 'offered', offer };
+      });
+    } catch (err: unknown) {
+      const pgErr = err as { code?: string };
+      // Partial unique index idx_offers_one_live_per_order guarantees at most 1 live offer
+      if (pgErr.code === '23505') {
+        return { status: 'abort' as const };
       }
+      throw err;
+    }
+
+    if (txOutcome.outcome === 'abort') {
+      return { status: 'abort' as const };
+    }
+    if (txOutcome.outcome === 'offered') {
+      return { status: 'offered' as const, offer: txOutcome.offer };
+    }
+    return { status: 'try_next' as const };
+  };
+
+  for (const radiusKm of radiusTiers) {
+    // Query COUNT 50 first; if all 50 are at capacity, expand to COUNT 200 before next radius
+    for (const fetchCount of [50, 200]) {
+      const candidates = await findNearestRiders({
+        lat: ord.rest_lat,
+        lng: ord.rest_lng,
+        radiusKm,
+        count: fetchCount,
+        excludeIds: Array.from(triedIds),
+      });
+
+      const freshCandidates = candidates.filter((c) => !triedIds.has(c.riderId));
+      for (const c of freshCandidates) {
+        triedIds.add(c.riderId);
+      }
+
+      if (freshCandidates.length > 0) {
+        // Batch pre-filter riders with free capacity to avoid wasted rollbacks under burst load;
+        // the atomic UPDATE ... WHERE reserved_slots < capacity inside withTx remains authoritative.
+        const availRes = await pool.query<{ user_id: string }>(
+          `SELECT user_id FROM riders
+           WHERE user_id = ANY($1::uuid[]) AND is_online = true AND reserved_slots < capacity`,
+          [freshCandidates.map((c) => c.riderId)]
+        );
+        const availSet = new Set(availRes.rows.map((r) => r.user_id));
+
+        for (const candidate of freshCandidates) {
+          if (!availSet.has(candidate.riderId)) continue;
+
+          const result = await tryOfferCandidate(candidate);
+          if (result.status === 'abort') {
+            return 'already_has_live_offer';
+          }
+          if (result.status === 'offered') {
+            const { offer } = result;
+            const ttlMs = Math.max(200, offer.expires_at.getTime() - Date.now());
+            await Promise.all([
+              enqueueOfferExpiry(offer.id, orderId, ttlMs).catch((err) =>
+                logger.warn(
+                  { err, offerId: offer.id },
+                  'Failed to schedule BullMQ expiry job; sweeper will handle'
+                )
+              ),
+              publishOrderEvent({
+                type: 'offer',
+                order_id: orderId,
+                at: new Date().toISOString(),
+                data: {
+                  offer_id: offer.id,
+                  rider_id: offer.rider_id,
+                  expires_at: offer.expires_at.toISOString(),
+                },
+              }),
+              redis
+                .publish(
+                  `rider:events:${offer.rider_id}`,
+                  JSON.stringify({
+                    type: 'offer',
+                    offer_id: offer.id,
+                    order_id: orderId,
+                    expires_at: offer.expires_at.toISOString(),
+                  })
+                )
+                .catch(() => {}),
+            ]);
+
+            return 'offered';
+          }
+        }
+      }
+
+      // Only expand to COUNT 200 if the COUNT 50 query was saturated
+      if (candidates.length < 50) break;
     }
   }
 
-  // No candidate available right now: increment attempts and retry with 3s backoff
+  // Exclusion reset: if excluded riders exist and online riders are present nearby,
+  // reset exclusions after the 5s cooldown so offers cycle back to the nearest riders.
+  let nextDelayMs = 3000;
+  if (allowCooldownReset && excludeIds.length > 0) {
+    const anyOnline = await findNearestRiders({
+      lat: ord.rest_lat,
+      lng: ord.rest_lng,
+      radiusKm: radiusTiers[radiusTiers.length - 1],
+      count: 1,
+    });
+    if (anyOnline.length > 0) {
+      const lastRes = await pool.query<{ last_at: Date | null }>(
+        `SELECT max(COALESCE(responded_at, expires_at)) AS last_at
+         FROM offers
+         WHERE order_id = $1
+           AND created_at >= COALESCE($2::timestamptz, '-infinity'::timestamptz)`,
+        [orderId, ord.dispatch_exclude_after]
+      );
+      const lastAt = lastRes.rows[0]?.last_at;
+      const cooldownMs = config.DISPATCH_EXCLUSION_COOLDOWN_SECONDS * 1000;
+      const elapsedMs = lastAt ? Date.now() - lastAt.getTime() : cooldownMs;
+
+      if (elapsedMs >= cooldownMs) {
+        await pool.query(`UPDATE orders SET dispatch_exclude_after = now() WHERE id = $1`, [
+          orderId,
+        ]);
+        return attemptDispatchForOrder(orderId, false);
+      }
+      nextDelayMs = Math.max(100, cooldownMs - elapsedMs + 50);
+    }
+  }
+
+  // No candidate available right now: increment attempts and retry with backoff
   await pool.query(
     `UPDATE orders SET dispatch_attempts = dispatch_attempts + 1, dispatch_state = 'pending' WHERE id = $1 AND status = 'READY' AND rider_id IS NULL`,
     [orderId]
   );
 
   if (dispatchWorker) {
-    await enqueueDispatch(orderId, 3000, `retry-${Date.now()}`).catch((err) =>
+    await enqueueDispatch(orderId, nextDelayMs, `retry-${Date.now()}`).catch((err) =>
       logger.warn({ err, orderId }, 'Failed to schedule dispatch backoff retry')
     );
   }
@@ -441,30 +504,43 @@ export async function sweepExpiredOffers(): Promise<number> {
   return count;
 }
 
-export async function sweepUnassignedReadyOrders(): Promise<number> {
+export async function sweepUnassignedReadyOrders(minAgeMs = 0): Promise<number> {
   const readyRes = await pool.query<{ id: string }>(
     `SELECT o.id
      FROM orders o
      WHERE o.status = 'READY'
        AND o.rider_id IS NULL
+       AND ($1::int <= 0 OR o.ready_at <= now() - make_interval(secs => $1::float8 / 1000.0))
        AND NOT EXISTS (
          SELECT 1 FROM offers f
          WHERE f.order_id = o.id AND f.status IN ('pending', 'accepted')
        )
      ORDER BY o.ready_at ASC NULLS LAST
-     LIMIT 50`
+     LIMIT 50`,
+    [minAgeMs]
   );
 
-  for (const row of readyRes.rows) {
-    await enqueueDispatch(row.id).catch((err) =>
-      logger.warn({ err, orderId: row.id }, 'Sweeper failed to enqueue dispatch')
-    );
-  }
+  await Promise.all(
+    readyRes.rows.map((row) =>
+      enqueueDispatch(row.id).catch((err) =>
+        logger.warn({ err, orderId: row.id }, 'Sweeper failed to enqueue dispatch')
+      )
+    )
+  );
   return readyRes.rows.length;
 }
 
+let waitingSweepTimer: NodeJS.Timeout | null = null;
+
 export async function enqueueWaitingReadyOrders(): Promise<void> {
-  await sweepUnassignedReadyOrders();
+  // Coalesce burst slot-free events over a short 100ms window and skip brand-new READY orders
+  // whose initial onOrderReady job is already in flight.
+  if (waitingSweepTimer) return;
+  waitingSweepTimer = setTimeout(() => {
+    waitingSweepTimer = null;
+    void sweepUnassignedReadyOrders(250).catch(() => {});
+  }, 100);
+  waitingSweepTimer.unref();
 }
 
 export async function listRiderPendingOffers(riderId: string) {
@@ -886,6 +962,13 @@ export function startDispatchWorkers(): void {
     }, 2_000);
     expirySweeperTimer.unref();
   }
+}
+
+export async function resetDispatchQueuesForTests(): Promise<void> {
+  const dq = getDispatchQueue();
+  const eq = getExpiryQueue();
+  await dq.obliterate({ force: true }).catch(() => {});
+  await eq.obliterate({ force: true }).catch(() => {});
 }
 
 export async function closeDispatchQueues(): Promise<void> {
