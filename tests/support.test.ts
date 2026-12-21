@@ -383,6 +383,50 @@ describe('Phase 7: AI Support & Delay Classification', () => {
     expect(guardRes.json().answer).toContain('READY');
     expect(guardRes.json().answer).not.toContain('DELIVERED');
 
+    // Negation-aware grounding guard: "not yet delivered" / "hasn't been picked up" should pass
+    setSupportLlmProvider(
+      new MockLlmProvider((messages) => {
+        if (!messages.some((m) => m.role === 'tool')) {
+          return {
+            type: 'tool_calls',
+            toolCalls: [{ id: 'c1', name: 'get_order_status', arguments: {} }],
+          };
+        }
+        return {
+          type: 'text',
+          text: "Your order is READY at the restaurant and hasn't been picked up or delivered yet.",
+        };
+      })
+    );
+    const negatedRes = await app.inject({
+      method: 'POST',
+      url: '/api/support/ask',
+      headers: { authorization: `Bearer ${customer.token}` },
+      payload: { question: 'Where is my order?', order_id: order.id },
+    });
+    expect(negatedRes.statusCode).toBe(200);
+    expect(negatedRes.json().answer).toContain("hasn't been picked up or delivered yet");
+
+    // UUID inside question text extracts order_id cleanly and still enforces ownership
+    const uuidInQuestionRes = await app.inject({
+      method: 'POST',
+      url: '/api/support/ask',
+      headers: { authorization: `Bearer ${customer.token}` },
+      payload: { question: `Please check order ${order.id} for me` },
+    });
+    expect(uuidInQuestionRes.statusCode).toBe(200);
+    expect(uuidInQuestionRes.json().order_id).toBe(order.id);
+    expect(uuidInQuestionRes.json().status).toBe('READY');
+
+    const foreignUuidInQuestion = await app.inject({
+      method: 'POST',
+      url: '/api/support/ask',
+      headers: { authorization: `Bearer ${otherCustomer.token}` },
+      payload: { question: `Please check order ${order.id} for me` },
+    });
+    expect(foreignUuidInQuestion.statusCode).toBe(200);
+    expect(foreignUuidInQuestion.json().answer).toBe("I can't find that order.");
+
     // Also verify CANCELLED via deterministic fallback (provider cleared)
     setSupportLlmProvider(null);
     await app.inject({

@@ -7,6 +7,7 @@ import { config } from '../src/config';
 import { runMigrations } from '../src/db/migrate';
 import { closePool, pool } from '../src/db/pool';
 import { redis } from '../src/db/redis';
+import { ORDER_STATUSES, TRANSITION_TABLE } from '../src/modules/orders/stateMachine';
 
 describe('Phase 2: Orders, State Machine, Idempotency', () => {
   let app: FastifyInstance;
@@ -363,5 +364,46 @@ describe('Phase 2: Orders, State Machine, Idempotency', () => {
       rider.id,
     ]);
     expect(riderRow.rows[0].reserved_slots).toBe(0);
+  });
+
+  it('rejects every illegal (from -> to) transition in the state machine with 409 ILLEGAL_TRANSITION', async () => {
+    const illegalPairs: Array<[string, string]> = [];
+    for (const from of ORDER_STATUSES) {
+      for (const to of ORDER_STATUSES) {
+        if (!TRANSITION_TABLE[from][to]) {
+          illegalPairs.push([from, to]);
+        }
+      }
+    }
+
+    const orderIdsByStatus = new Map<string, string>();
+    try {
+      for (const status of ORDER_STATUSES) {
+        const id = crypto.randomUUID();
+        await pool.query(
+          `INSERT INTO orders (id, customer_id, restaurant_id, items, total, delivery_fee, surge_multiplier, delivery_lat, delivery_lng, status, payment_status, rider_id)
+           VALUES ($1, $2, $3, '[]'::jsonb, 100, 25, 1.0, 12.97, 77.59, $4, 'paid', $5)`,
+          [id, customer.id, restaurant.id, status, status === 'READY' || status === 'PICKED_UP' ? rider.id : null]
+        );
+        orderIdsByStatus.set(status, id);
+      }
+
+      for (const [from, to] of illegalPairs) {
+        const res = await app.inject({
+          method: 'POST',
+          url: `/api/orders/${orderIdsByStatus.get(from)}/status`,
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: { status: to },
+        });
+        expect(res.statusCode, `Expected ${from} -> ${to} to return 409`).toBe(409);
+        expect(res.json().error.code).toBe('ILLEGAL_TRANSITION');
+      }
+    } finally {
+      const ids = Array.from(orderIdsByStatus.values());
+      if (ids.length > 0) {
+        await pool.query('DELETE FROM order_events WHERE order_id = ANY($1)', [ids]);
+        await pool.query('DELETE FROM orders WHERE id = ANY($1)', [ids]);
+      }
+    }
   });
 });

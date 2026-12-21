@@ -123,6 +123,8 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
   afterAll(async () => {
     await stopDispatchWorkers();
     if (app) await app.close();
+    await clearGeoNear(PUNE.lat, PUNE.lng);
+    await pool.query('UPDATE riders SET is_online = false WHERE is_online = true');
     await redis.quit();
     await closePool();
   });

@@ -38,6 +38,8 @@ describe('Phase 4: Rider Location Store & Presence', () => {
 
   afterAll(async () => {
     if (app) await app.close();
+    await redis.del(REDIS_KEYS.ridersGeo, REDIS_KEYS.ridersLastSeen);
+    await pool.query('UPDATE riders SET is_online = false WHERE is_online = true');
     await redis.quit();
     await closePool();
   });

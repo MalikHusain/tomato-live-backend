@@ -7,6 +7,25 @@
 
 ---
 
+## Running Integration Tests
+Start PostgreSQL and Redis first, then run the sequential test suite (`vitest` with `fileParallelism: false`):
+```bash
+npm run test:infra
+npm test
+```
+
+## Running the Load & Concurrency Simulator
+Runs an external-only simulation (100 riders capacity 2, 300 orders over 2 minutes by default `--orders 200`, using only public HTTP routes + tokens):
+```bash
+npm run simulate -- --base http://127.0.0.1:3000 --riders 100 --orders 300 --minutes 2 --report-out docs/simulation-report.md
+```
+Against a live deployment (optionally append `--admin-token <ADMIN_JWT>` to query `/api/admin/invariants` at the end):
+```bash
+npm run simulate -- --base https://<YOUR_LIVE_HOST> --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test
+```
+
+---
+
 ## Live SSE Tracking Contract (`GET /api/orders/:id/track`)
 
 - **Auth**: `Authorization: Bearer <JWT>` header **or** `?token=<JWT>` query parameter (for browser `EventSource`). Allowed for the order's customer, restaurant, assigned rider, or admin. Auth/ownership errors (`401`/`403`/`404`/`429`) return the standard JSON error envelope before streaming starts.
@@ -75,6 +94,16 @@ curl -X POST http://localhost:3000/api/support/ask \
   "grounded": true,
   "data": { "order": {}, "tracking": {}, "delay": {} }
 }
+```
+
+### Running One Real Gemini Call Locally
+```bash
+LLM_API_KEY=your_gemini_api_key LLM_MODEL=gemini-2.5-flash npm run dev
+# Then in another terminal, ask about an existing order:
+curl -X POST http://localhost:3000/api/support/ask \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"question":"Where is my order?"}'
 ```
 
 ### Delay Classifier Reasons & Default Thresholds

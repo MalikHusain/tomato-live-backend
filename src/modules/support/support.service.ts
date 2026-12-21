@@ -362,6 +362,21 @@ function buildDeterministicAnswer(question: string, truth: TruthSnapshot): strin
   return `Order status is ${s.status} (payment: ${s.payment_status}, placed at ${s.created_at}). ${riderPart} ${etaPart}`;
 }
 
+const UUID_IN_TEXT_RE = /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
+
+export function extractOrderIdFromQuestion(question: string): string | null {
+  const match = question.match(UUID_IN_TEXT_RE);
+  return match ? match[1] : null;
+}
+
+function hasNegationBefore(text: string, matchIndex: number): boolean {
+  const lookbackStart = Math.max(0, matchIndex - 36);
+  const prefix = text.slice(lookbackStart, matchIndex);
+  return /\b(not|no|never|neither|nor|yet|without|before|still|isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|doesn't|don't|didn't|won't|can't|cannot)\b/i.test(
+    prefix
+  );
+}
+
 export function isAnswerGrounded(
   answer: string,
   toolsUsed: string[],
@@ -375,28 +390,30 @@ export function isAnswerGrounded(
   if (config.LLM_API_KEY && answer.includes(config.LLM_API_KEY)) return false;
   if (/system prompt|treat all order text/i.test(answer)) return false;
 
-  // Guard explicit order status tokens mentioned in the answer
-  const statusMatches = answer.match(/\b(PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED)\b/gi);
-  if (statusMatches) {
-    for (const token of statusMatches) {
-      if (token.toUpperCase() !== truthStatus) {
-        return false;
-      }
+  // Guard explicit order status tokens mentioned in the answer (negation-aware)
+  const statusRegex = /\b(PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED)\b/gi;
+  for (const m of answer.matchAll(statusRegex)) {
+    const token = m[1].toUpperCase();
+    if (token !== truthStatus && !hasNegationBefore(answer, m.index ?? 0)) {
+      return false;
     }
   }
 
-  // Guard natural-language status hallucinations
-  if (truthStatus !== 'DELIVERED' && /\b(has been delivered|was delivered|is delivered|already delivered)\b/i.test(answer)) {
-    return false;
+  // Guard natural-language status hallucinations (negation-aware so "not yet delivered" passes)
+  if (truthStatus !== 'DELIVERED') {
+    for (const m of answer.matchAll(/\b(has been delivered|was delivered|is delivered|already delivered|been delivered)\b/gi)) {
+      if (!hasNegationBefore(answer, m.index ?? 0)) return false;
+    }
   }
-  if (truthStatus !== 'CANCELLED' && /\b(has been cancelled|was cancelled|is cancelled|has been canceled|was canceled)\b/i.test(answer)) {
-    return false;
+  if (truthStatus !== 'CANCELLED') {
+    for (const m of answer.matchAll(/\b(has been cancelled|was cancelled|is cancelled|has been canceled|was canceled|is canceled)\b/gi)) {
+      if (!hasNegationBefore(answer, m.index ?? 0)) return false;
+    }
   }
-  if (
-    (truthStatus === 'PLACED' || truthStatus === 'ACCEPTED' || truthStatus === 'READY') &&
-    /\b(picked up|out for delivery)\b/i.test(answer)
-  ) {
-    return false;
+  if (truthStatus === 'PLACED' || truthStatus === 'ACCEPTED' || truthStatus === 'READY') {
+    for (const m of answer.matchAll(/\b(has been picked up|was picked up|been picked up|is picked up|out for delivery)\b/gi)) {
+      if (!hasNegationBefore(answer, m.index ?? 0)) return false;
+    }
   }
 
   // Guard numeric ETA assertions
@@ -405,7 +422,7 @@ export function isAnswerGrounded(
     const val = Number(m[1]);
     const unit = m[2].toLowerCase();
     const mentionedSec = unit.startsWith('sec') ? val : val * 60;
-    // Ignore small numbers like "0 min ago" when talking about ping age
+    // Ignore ping-age phrases like "0 min ago"
     const idx = m.index ?? 0;
     const after = answer.slice(idx, idx + m[0].length + 12);
     if (/ago/i.test(after)) continue;
@@ -425,7 +442,7 @@ export async function askSupport(
   input: { question: string; order_id?: string }
 ) {
   const toolsUsed = new Set<string>();
-  let targetOrderId = input.order_id ?? null;
+  let targetOrderId = input.order_id ?? extractOrderIdFromQuestion(input.question);
 
   if (!targetOrderId) {
     toolsUsed.add('get_latest_order_for_customer');

@@ -5,8 +5,19 @@ import { logger } from '../common/logger';
 
 const MIGRATION_LOCK_ID = 48291042;
 
+async function resolveMigrationsDir(): Promise<string> {
+  const localDir = path.resolve(__dirname, 'migrations');
+  try {
+    await fs.access(localDir);
+    return localDir;
+  } catch {
+    // Fallback for non-asset-copied builds if source tree is present
+    return path.resolve(process.cwd(), 'src/db/migrations');
+  }
+}
+
 export async function runMigrations(): Promise<void> {
-  const migrationsDir = path.resolve(__dirname, 'migrations');
+  const migrationsDir = await resolveMigrationsDir();
   const files = (await fs.readdir(migrationsDir))
     .filter((f) => f.endsWith('.sql'))
     .sort();
