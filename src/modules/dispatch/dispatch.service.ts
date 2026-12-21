@@ -13,6 +13,7 @@ import {
   addRiderActiveOrder,
   registerRiderPresenceHooks,
 } from '../riders/riders.service';
+import { startSurgeWorker, stopSurgeWorker } from './surge.service';
 
 const DISPATCH_QUEUE_NAME = 'tomato-dispatch';
 const EXPIRY_QUEUE_NAME = 'tomato-offer-expiry';
@@ -114,12 +115,13 @@ export async function attemptDispatchForOrder(
     status: string;
     rider_id: string | null;
     restaurant_id: string;
+    surge_multiplier: number;
     rest_lat: number;
     rest_lng: number;
     dispatch_exclude_after: Date | null;
     excluded_riders: string[] | null;
   }>(
-    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, o.dispatch_exclude_after,
+    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, o.surge_multiplier, o.dispatch_exclude_after,
             u.lat AS rest_lat, u.lng AS rest_lng,
             ARRAY(
               SELECT DISTINCT f.rider_id
@@ -141,13 +143,21 @@ export async function attemptDispatchForOrder(
   const excludeIds = ord.excluded_riders ?? [];
   const triedIds = new Set<string>(excludeIds);
 
-  const radiusTiers = Array.from(
-    new Set([
-      config.DISPATCH_RADIUS_KM,
-      Math.max(config.DISPATCH_RADIUS_KM, 8),
-      Math.max(config.DISPATCH_RADIUS_KM, 10),
-    ])
-  );
+  const highSurge = config.SURGE_ENABLED && Number(ord.surge_multiplier) >= 1.5;
+  const radiusTiers = highSurge
+    ? Array.from(
+        new Set([
+          Math.max(config.DISPATCH_RADIUS_KM, 8),
+          Math.max(config.DISPATCH_RADIUS_KM, 10),
+        ])
+      )
+    : Array.from(
+        new Set([
+          config.DISPATCH_RADIUS_KM,
+          Math.max(config.DISPATCH_RADIUS_KM, 8),
+          Math.max(config.DISPATCH_RADIUS_KM, 10),
+        ])
+      );
 
   const tryOfferCandidate = async (candidate: { riderId: string; distanceKm: number }) => {
     let txOutcome:
@@ -248,16 +258,30 @@ export async function attemptDispatchForOrder(
       if (freshCandidates.length > 0) {
         // Batch pre-filter riders with free capacity to avoid wasted rollbacks under burst load;
         // the atomic UPDATE ... WHERE reserved_slots < capacity inside withTx remains authoritative.
-        const availRes = await pool.query<{ user_id: string }>(
-          `SELECT user_id FROM riders
+        const availRes = await pool.query<{ user_id: string; reserved_slots: number }>(
+          `SELECT user_id, reserved_slots FROM riders
            WHERE user_id = ANY($1::uuid[]) AND is_online = true AND reserved_slots < capacity`,
           [freshCandidates.map((c) => c.riderId)]
         );
-        const availSet = new Set(availRes.rows.map((r) => r.user_id));
+        const reservedByRider = new Map(availRes.rows.map((r) => [r.user_id, r.reserved_slots]));
 
-        for (const candidate of freshCandidates) {
-          if (!availSet.has(candidate.riderId)) continue;
+        let orderedCandidates = freshCandidates.filter((c) => reservedByRider.has(c.riderId));
+        if (highSurge && orderedCandidates.length > 1) {
+          // Under high surge (>=1.5), among candidates within 15% of nearest free rider, prefer lowest load
+          const nearestDist = orderedCandidates[0].distanceKm;
+          const threshold = nearestDist * 1.15;
+          const nearBand = orderedCandidates
+            .filter((c) => c.distanceKm <= threshold)
+            .sort(
+              (a, b) =>
+                (reservedByRider.get(a.riderId) ?? 0) - (reservedByRider.get(b.riderId) ?? 0) ||
+                a.distanceKm - b.distanceKm
+            );
+          const restCandidates = orderedCandidates.filter((c) => c.distanceKm > threshold);
+          orderedCandidates = [...nearBand, ...restCandidates];
+        }
 
+        for (const candidate of orderedCandidates) {
           const result = await tryOfferCandidate(candidate);
           if (result.status === 'abort') {
             return 'already_has_live_offer';
@@ -966,6 +990,8 @@ export function startDispatchWorkers(): void {
     }, 2_000);
     expirySweeperTimer.unref();
   }
+
+  startSurgeWorker();
 }
 
 export async function resetDispatchQueuesForTests(): Promise<void> {
@@ -987,6 +1013,7 @@ export async function closeDispatchQueues(): Promise<void> {
 }
 
 export async function stopDispatchWorkers(): Promise<void> {
+  await stopSurgeWorker();
   if (readySweeperTimer) {
     clearInterval(readySweeperTimer);
     readySweeperTimer = null;

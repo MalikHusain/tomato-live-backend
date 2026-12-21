@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { authenticate, requireRole } from '../../common/auth';
 import { errorResponseSchema } from '../../common/schemas';
 import { getSystemInvariants } from '../dispatch/dispatch.service';
+import { getAdminSurgeSnapshot } from '../dispatch/surge.service';
 
 export async function adminRoutes(app: FastifyInstance): Promise<void> {
   const typed = app.withTypeProvider<ZodTypeProvider>();
@@ -33,6 +34,38 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     },
     async () => {
       return getSystemInvariants();
+    }
+  );
+
+  typed.get(
+    '/api/admin/surge',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['Admin'],
+        summary: 'Current surge multiplier cells (demand, free supply slots, smoothed multiplier)',
+        security: [{ bearerAuth: [] }],
+        response: {
+          200: z.object({
+            enabled: z.boolean(),
+            updated_at: z.string(),
+            cells: z.array(
+              z.object({
+                geohash: z.string(),
+                demand: z.number().int(),
+                supply: z.number().int(),
+                multiplier: z.number(),
+                updated_at: z.string(),
+              })
+            ),
+          }),
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+        },
+      },
+    },
+    async () => {
+      return getAdminSurgeSnapshot();
     }
   );
 }

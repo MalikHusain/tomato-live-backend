@@ -48,6 +48,7 @@ async function main(): Promise<void> {
       'expiry-worker',
       'ready-sweeper',
       'expiry-sweeper',
+      'surge-worker',
       'offline-sweeper',
       'location-history-batcher',
       'delay-classifier'

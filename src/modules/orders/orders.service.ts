@@ -4,6 +4,7 @@ import { AppError } from '../../common/errors';
 import { pool, withTx } from '../../db/pool';
 import { redis } from '../../db/redis';
 import { REDIS_KEYS } from '../auth/auth.service';
+import { getSurgeMultiplierForPoint } from '../dispatch/surge.service';
 import { OrderRow, OrderStatus } from './stateMachine';
 
 export interface NormalizedOrderItem {
@@ -178,9 +179,9 @@ export async function createOrderIdempotent(
         );
       }
 
-      // Verify restaurant exists
-      const restRes = await client.query<{ id: string }>(
-        `SELECT id FROM users WHERE id = $1 AND role = 'restaurant'`,
+      // Verify restaurant exists and load its coordinates for surge zone lookup
+      const restRes = await client.query<{ id: string; lat: number; lng: number }>(
+        `SELECT id, lat, lng FROM users WHERE id = $1 AND role = 'restaurant'`,
         [input.restaurant_id]
       );
       if (restRes.rowCount === 0) {
@@ -188,6 +189,7 @@ export async function createOrderIdempotent(
           restaurant_id: input.restaurant_id,
         });
       }
+      const restRow = restRes.rows[0];
 
       // Resolve delivery coordinates (default to customer's registered coords)
       let deliveryLat = input.delivery_lat;
@@ -204,7 +206,7 @@ export async function createOrderIdempotent(
         deliveryLng = deliveryLng ?? custRes.rows[0].lng;
       }
 
-      const surgeMultiplier = 1.0;
+      const surgeMultiplier = await getSurgeMultiplierForPoint(restRow.lat, restRow.lng);
       const deliveryFee = roundMoney(25.0 * surgeMultiplier);
       const paymentId = `pay_${crypto.randomUUID()}`;
 
