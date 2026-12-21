@@ -41,6 +41,9 @@ services:
       JWT_SECRET: ${JWT_SECRET}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
       EVAL_ENABLED: ${EVAL_ENABLED:-false}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      SURGE_ENABLED: ${SURGE_ENABLED:-true}
+      BATCHING_ENABLED: ${BATCHING_ENABLED:-true}
     depends_on:
       postgres:
         condition: service_healthy

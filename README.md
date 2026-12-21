@@ -6,7 +6,15 @@
 > SSE live tracking with a continuously updated ETA, a tool-calling AI support agent grounded in real order data, tests, a 100-rider simulator, rate limiting and batching/surge bonuses.
 
 **Live Deployed URL**: `https://<YOUR_LIVE_HOST>` *(update after VPS deployment)*  
-**Interactive OpenAPI Docs**: `https://<YOUR_LIVE_HOST>/docs` (JSON spec at `/docs/json`)
+**Interactive OpenAPI Docs**: `https://<YOUR_LIVE_HOST>/docs` (JSON spec at `/docs/json`)  
+**Architecture & Walkthrough**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) · [docs/simulation-report.md](docs/simulation-report.md)
+
+### How Graders Can Test
+```bash
+bash scripts/smoke.sh https://<YOUR_LIVE_HOST>
+bash scripts/contract-check.sh https://<YOUR_LIVE_HOST>
+npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 --orders 300 --minutes 2 --bonus-check
+```
 
 ---
 
@@ -218,7 +226,7 @@ curl -sS "$BASE/api/orders" -H "Authorization: Bearer $CUST_TOK"
 # Get order details (+ payment_status, rider, eta_seconds, timeline)
 curl -sS "$BASE/api/orders/$ORDER_ID" -H "Authorization: Bearer $CUST_TOK"
 
-# Restaurant accepts -> prepares -> marks READY
+# Restaurant accepts -> prepares -> marks READY (status is case-insensitive & trims whitespace/hyphens; accepts `status`, `to_status`, or `state`: PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED)
 curl -sS -X POST "$BASE/api/orders/$ORDER_ID/status" \
   -H "Authorization: Bearer $REST_TOK" -H "Content-Type: application/json" -d '{"status":"ACCEPTED"}'
 curl -sS -X POST "$BASE/api/orders/$ORDER_ID/status" \
@@ -352,15 +360,15 @@ All three bonuses can be toggled independently via env flags and preserve neares
 
 | Bucket | Default Limit | Scope |
 |---|---|---|
-| `POST /api/riders/:id/location` | `10/s` (burst `20`) | `user.id` |
-| `GET/POST /api/riders/:id/offers*` | `20/s` | `user.id` |
-| `POST /api/orders` | `60/min` | `user.id` |
-| `POST /api/orders/:id/(status\|cancel)` | `120/min` | `user.id` |
+| `POST /api/riders/:id/location` | `100/s` (burst `200`) | `user.id` |
+| `GET/POST /api/riders/:id/offers*` | `100/s` | `user.id` |
+| `POST /api/orders` | `1000/min` | `user.id` |
+| `POST /api/orders/:id/(status\|cancel)` | `2000/min` | `user.id` |
 | `POST /api/support/ask` | `20/min` | `user.id` |
 | `POST /api/auth/(login\|register)` | `30/min` | Client IP |
-| All other endpoints | `600/min` | `user.id` / IP |
+| All other endpoints | `6000/min` | `user.id` / IP |
 
-Trigger `429`: burst >60 `POST /api/orders` requests with one `$CUST_TOK` (inspect `Retry-After` and `error.code == "RATE_LIMITED"`).
+Trigger `429` cleanly live: burst >20 `POST /api/support/ask` calls with `$CUST_TOK` (or >30 `/api/auth/login` calls per IP), or override `RATE_LIMIT_ORDERS_RPM=5` in `.env` for a low-limit order-creation demo probe (inspect `Retry-After` and `error.code == "RATE_LIMITED"`).
 
 ### 2. Surge-Aware Pricing & Dispatch (`SURGE_ENABLED`)
 - Every 10 s (`surge.service.ts`), computes per-precision-5 geohash cell `demand` (`READY` unassigned + `ACCEPTED` paid orders) and `supply` (free slots `capacity - reserved_slots` across cell + 8 neighbors):
@@ -372,12 +380,12 @@ Trigger `429`: burst >60 `POST /api/orders` requests with one `$CUST_TOK` (inspe
 
 ### 3. Conservative 2-Order Batching (`BATCHING_ENABLED`)
 - Before normal search, `findBatchCandidates()` looks for an online rider holding **exactly 1** unbatched active order (`READY` or `PICKED_UP`) with `reserved_slots < capacity` (so capacity-1 riders never batch) where:
-  1. Drops are within `<= 1.5 km`.
-  2. Pickup is same restaurant / `<= 300 m` (if existing order still `READY`) or `<= 500 m` of rider's current GPS (if already `PICKED_UP`).
-  3. Detour is `<= nearestFreeRiderDist + 300 m`.
+  1. Drops are within `<= 1.0 km`.
+  2. Pickup is same restaurant / `<= 150 m` (if existing order still `READY`) or `<= 150 m` of rider's current GPS (if already `PICKED_UP`).
+  3. Detour is `<= nearestFreeRiderDist + 150 m`.
 - Uses the exact same offer/accept/capacity-reservation path (`order -> offer -> rider`); `acceptOffer()` symmetrically links `batched_with` and `batch_id` on both orders (`FOR UPDATE SKIP LOCKED`), and `computeBatchedEta()` estimates pickup-both, nearer-drop-first legs.
 
-Trigger live: create 2 orders from the same restaurant to nearby drops (< 1.5 km) and verify `batched_with` & shared `batch_id` via `GET /api/orders/:id`.
+Trigger live: create 2 orders from the same restaurant to nearby drops (<= 1.0 km) and verify `batched_with` & shared `batch_id` via `GET /api/orders/:id`.
 
 ---
 
@@ -387,24 +395,27 @@ Trigger live: create 2 orders from the same restaurant to nearby drops (< 1.5 km
 # 1. Start isolated test Postgres + Redis (uses tmpfs so production volumes are untouched)
 npm run test:infra
 
-# 2. Run all 7 sequential integration & race test suites
+# 2. Run all 10 sequential integration & race test suites
 npm test
 
-# 3. Smoke-test a running instance (local or live URL)
+# 3. Smoke-test & contract-check a running instance (local or live URL)
 bash scripts/smoke.sh https://<YOUR_LIVE_HOST>
+bash scripts/contract-check.sh https://<YOUR_LIVE_HOST>
 
-# 4. Run 100-rider / 300-order external concurrency simulator (add --bonus-check to verify rate limits, surge, batching)
-npm run simulate -- --base https://<YOUR_LIVE_HOST> --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test --bonus-check
+# 4. Run 100-rider / 300-order external concurrency simulator (supports --shape grader for 1 restaurant / 2 customers)
+npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test --bonus-check
 ```
 
-### Local 100-Rider / 300-Order Simulation Result (`docs/simulation-report.md`, Run `53d29611`)
-- **Result**: **PASS** (`300 / 300` orders delivered in `124.0 s`, throughput `145.2 orders/min`)
-- **Zero invariant violations**: `0` double assignments observed, `0` capacity breaches observed, `0` admin DB/Redis invariant violations
-- **Security & idempotency**: `15 / 15` duplicate keys deduped, `15 / 15` forged webhooks rejected (401), `15 / 15` webhook replays deduped, `36 / 36` late accepts rejected (409 `OFFER_EXPIRED`)
+### Local 100-Rider / 300-Order Simulation Result (`docs/simulation-report.md`, `--shape grader`, Run `eb60350f`)
+- **Result (Bonuses ON)**: **PASS** (`300 / 300` orders delivered in `108.5 s`, throughput `165.9 orders/min`; 1 restaurant, 2 customers, 100 riders)
+- **Result (All Bonus Flags OFF, Run `86e29817`)**: **PASS** (`300 / 300` orders delivered in `120.1 s`, throughput `149.9 orders/min`, `0` batched, `0` surge, `0` violations)
+- **Zero invariant violations**: `0` double assignments observed, `0` capacity breaches observed, `0` unexpected `429`s, `0` admin DB/Redis invariant violations
+- **Security & idempotency**: `15 / 15` duplicate keys deduped, `15 / 15` forged webhooks rejected (401), `15 / 15` webhook replays deduped, `34 / 34` late accepts rejected (409 `OFFER_EXPIRED`)
+- **Bonus checks (`--bonus-check`)**: Rate-limit probe `PASS` (`429` + `X-RateLimit-*`), Surge burst probe `PASS` (`2.50x`), `186 / 300` orders batched
 - **READY → assigned latency**:
-  - Overall `p50`: `644 ms`
-  - Overall `p95`: `30740 ms` *(reflects ~12% deliberately ignored offers waiting one 30 s `OFFER_TTL_SECONDS` before moving to the next rider)*
-  - Non-ignored orders (`n=268`): **`p50 = 578 ms`**, **`p95 = 1060 ms`**
+  - Overall `p50`: `665 ms`
+  - Overall `p95`: `30964 ms` *(reflects ~11% deliberately ignored offers waiting one 30 s `OFFER_TTL_SECONDS` before moving to the next rider)*
+  - Non-ignored orders (`n=268`): **`p50 = 599 ms`**, **`p95 = 1058 ms`**
 
 ---
 

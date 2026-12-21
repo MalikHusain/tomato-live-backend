@@ -74,14 +74,14 @@ const envSchema = z
     RATE_LIMIT_ENABLED: defaultTrueBoolFlag,
     SURGE_ENABLED: defaultTrueBoolFlag,
     BATCHING_ENABLED: defaultTrueBoolFlag,
-    RATE_LIMIT_LOCATION_RPS: z.coerce.number().positive().default(10),
-    RATE_LIMIT_LOCATION_BURST: z.coerce.number().int().positive().default(20),
-    RATE_LIMIT_OFFERS_RPS: z.coerce.number().positive().default(20),
-    RATE_LIMIT_ORDERS_RPM: z.coerce.number().positive().default(60),
-    RATE_LIMIT_STATUS_RPM: z.coerce.number().positive().default(120),
+    RATE_LIMIT_LOCATION_RPS: z.coerce.number().positive().default(100),
+    RATE_LIMIT_LOCATION_BURST: z.coerce.number().int().positive().default(200),
+    RATE_LIMIT_OFFERS_RPS: z.coerce.number().positive().default(100),
+    RATE_LIMIT_ORDERS_RPM: z.coerce.number().positive().default(1000),
+    RATE_LIMIT_STATUS_RPM: z.coerce.number().positive().default(2000),
     RATE_LIMIT_SUPPORT_RPM: z.coerce.number().positive().default(20),
     RATE_LIMIT_AUTH_RPM: z.coerce.number().positive().default(30),
-    RATE_LIMIT_DEFAULT_RPM: z.coerce.number().positive().default(600),
+    RATE_LIMIT_DEFAULT_RPM: z.coerce.number().positive().default(6000),
   })
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';

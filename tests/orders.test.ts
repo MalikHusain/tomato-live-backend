@@ -220,22 +220,22 @@ describe('Phase 2: Orders, State Machine, Idempotency', () => {
     });
     expect(otherRestAccept.statusCode).toBe(403);
 
-    // Owning restaurant accepts -> ACCEPTED
+    // Owning restaurant accepts -> ACCEPTED (case-insensitive normalization)
     const acceptRes = await app.inject({
       method: 'POST',
       url: `/api/orders/${order.id}/status`,
       headers: { authorization: `Bearer ${restaurant.token}` },
-      payload: { status: 'ACCEPTED' },
+      payload: { status: 'accepted' },
     });
     expect(acceptRes.statusCode).toBe(200);
     expect(acceptRes.json().status).toBe('ACCEPTED');
 
-    // Owning restaurant marks READY -> READY
+    // Owning restaurant marks READY -> READY (`to_status` alias)
     const readyRes = await app.inject({
       method: 'POST',
       url: `/api/orders/${order.id}/status`,
       headers: { authorization: `Bearer ${restaurant.token}` },
-      payload: { status: 'READY' },
+      payload: { to_status: 'ready' },
     });
     expect(readyRes.statusCode).toBe(200);
     expect(readyRes.json().status).toBe('READY');
@@ -259,7 +259,7 @@ describe('Phase 2: Orders, State Machine, Idempotency', () => {
       method: 'POST',
       url: `/api/orders/${order.id}/status`,
       headers: { authorization: `Bearer ${rider.token}` },
-      payload: { status: 'PICKED_UP' },
+      payload: { status: 'picked-up' },
     });
     expect(pickupRes.statusCode).toBe(200);
     expect(pickupRes.json().status).toBe('PICKED_UP');

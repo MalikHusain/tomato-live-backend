@@ -240,6 +240,22 @@ export async function ordersRoutes(app: FastifyInstance): Promise<void> {
     }
   );
 
+  const normalizeStatusValue = (val: unknown): unknown => {
+    if (typeof val !== 'string') return val;
+    return val.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  };
+
+  const statusUpdateBodySchema = z
+    .object({
+      status: z.preprocess(normalizeStatusValue, z.enum(ORDER_STATUSES)).optional(),
+      to_status: z.preprocess(normalizeStatusValue, z.enum(ORDER_STATUSES)).optional(),
+      state: z.preprocess(normalizeStatusValue, z.enum(ORDER_STATUSES)).optional(),
+      reason: z.string().max(500).optional(),
+    })
+    .refine((b) => (b.status ?? b.to_status ?? b.state) !== undefined, {
+      message: `status is required (accepted: ${ORDER_STATUSES.join(', ')})`,
+    });
+
   typed.post(
     '/api/orders/:id/status',
     {
@@ -249,10 +265,7 @@ export async function ordersRoutes(app: FastifyInstance): Promise<void> {
         summary: 'Transition an order through the state machine',
         security: [{ bearerAuth: [] }],
         params: z.object({ id: uuidSchema }),
-        body: z.object({
-          status: z.enum(ORDER_STATUSES),
-          reason: z.string().max(500).optional(),
-        }),
+        body: statusUpdateBodySchema,
         response: {
           200: orderSchema,
           400: errorResponseSchema,
@@ -264,9 +277,10 @@ export async function ordersRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (request) => {
+      const targetStatus = (request.body.status ?? request.body.to_status ?? request.body.state)!;
       const updated = await transitionOrder(
         request.params.id,
-        request.body.status,
+        targetStatus,
         request.user!,
         { reason: request.body.reason }
       );

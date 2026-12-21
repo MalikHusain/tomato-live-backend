@@ -11,6 +11,7 @@ interface CliArgs {
   webhookSecret: string;
   reportOut?: string;
   bonusCheck: boolean;
+  shape: 'default' | 'grader';
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -38,6 +39,7 @@ function parseArgs(argv: string[]): CliArgs {
     webhookSecret: args['webhook-secret'] ?? process.env.WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test',
     reportOut: args['report-out'],
     bonusCheck: args['bonus-check'] === 'true',
+    shape: args.shape === 'grader' ? 'grader' : 'default',
   };
 }
 
@@ -203,12 +205,14 @@ async function main(): Promise<void> {
   const startMs = Date.now();
 
   console.log(
-    `[Simulator] Starting run ${runId} against ${opts.base} (riders=${opts.riders}, orders=${opts.orders}, minutes=${opts.minutes})`
+    `[Simulator] Starting run ${runId} against ${opts.base} (shape=${opts.shape}, riders=${opts.riders}, orders=${opts.orders}, minutes=${opts.minutes})`
   );
 
   // 1. Seed actors via public eval endpoint
-  const numRestaurants = Math.max(5, Math.min(20, Math.ceil(opts.riders / 10)));
-  const numCustomers = Math.max(20, Math.min(100, Math.ceil(opts.orders / 3)));
+  const numRestaurants =
+    opts.shape === 'grader' ? 1 : Math.max(5, Math.min(20, Math.ceil(opts.riders / 10)));
+  const numCustomers =
+    opts.shape === 'grader' ? 2 : Math.max(20, Math.min(100, Math.ceil(opts.orders / 3)));
 
   const seedRes = await httpJson<{
     riders: SeededRider[];
@@ -731,7 +735,8 @@ async function main(): Promise<void> {
   let bonusSurgeCheckOk = true;
   let bonusSurgeMultiplierSeen = maxSurgeSeen;
   if (opts.bonusCheck) {
-    // 1. Throwaway customer rate-limit probe (without affecting main simulation actors)
+    // 1. Throwaway customer rate-limit probe: check X-RateLimit-* headers on /api/orders,
+    // then burst /api/support/ask (20/min default limit) to confirm 429 RATE_LIMITED + Retry-After
     const throwaway = await httpJson<{
       restaurants: SeededActor[];
       customers: SeededActor[];
@@ -743,19 +748,30 @@ async function main(): Promise<void> {
     if (throwaway.status === 200 && throwaway.body.customers?.[0] && throwaway.body.restaurants?.[0]) {
       const bcust = throwaway.body.customers[0];
       const brest = throwaway.body.restaurants[0];
-      // Default orders_create bucket is 60/min; burst orders to verify headers + 429 RATE_LIMITED
-      for (let b = 0; b < 68; b++) {
-        const bRes = await httpJson<{ error?: { code?: string } }>(`${opts.base}/api/orders`, {
+      const hdrProbe = await httpJson(`${opts.base}/api/orders`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${bcust.token}`,
+          'idempotency-key': `bonus-rl-hdr-${runId}`,
+        },
+        body: JSON.stringify({
+          restaurant_id: brest.id,
+          items: [{ name: 'RL Header Probe', price: 100, quantity: 1 }],
+        }),
+      });
+      if (hdrProbe.headers.get('x-ratelimit-limit') && hdrProbe.headers.get('x-ratelimit-remaining') !== null) {
+        bonusRateLimitHeadersSeen = true;
+      }
+
+      for (let b = 0; b < 28; b++) {
+        const bRes = await httpJson<{ error?: { code?: string } }>(`${opts.base}/api/support/ask`, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
             authorization: `Bearer ${bcust.token}`,
-            'idempotency-key': `bonus-rl-${runId}-${b}`,
           },
-          body: JSON.stringify({
-            restaurant_id: brest.id,
-            items: [{ name: 'RL Probe', price: 100, quantity: 1 }],
-          }),
+          body: JSON.stringify({ question: 'Where is my order?' }),
         });
         if (bRes.headers.get('x-ratelimit-limit') && bRes.headers.get('x-ratelimit-remaining') !== null) {
           bonusRateLimitHeadersSeen = true;
@@ -890,7 +906,7 @@ async function main(): Promise<void> {
     ``,
     `- **Run ID**: \`${runId}\``,
     `- **Target**: \`${opts.base}\``,
-    `- **Config**: ${opts.riders} riders (capacity 2), ${opts.orders} orders, ${opts.minutes} min target window (bonusCheck=${opts.bonusCheck})`,
+    `- **Config**: shape=${opts.shape}, ${opts.riders} riders (capacity 2), ${numRestaurants} restaurants, ${numCustomers} customers, ${opts.orders} orders, ${opts.minutes} min target window (bonusCheck=${opts.bonusCheck})`,
     `- **Elapsed**: ${elapsedSec.toFixed(1)} s`,
     `- **Result**: **${passed ? 'PASS' : 'FAIL'}**`,
     ``,

@@ -192,8 +192,8 @@ describe('Bonus 3: Conservative 2-Order Batching', () => {
     expect(o1Get.json().batched_with).toBe(o2);
     expect(o1Get.json().batch_id).toBe(acc2.json().order.batch_id);
 
-    // Order 3: far drop (4 km away) -> MUST NOT batch even if rBusy had a slot; rIdle gets it
-    const o3 = await createReadyOrder(cust.token, rest.id, rest.token, drop1Lat + 0.036, drop1Lng);
+    // Order 3: drop > 1.0 km away (~1.22 km) -> MUST NOT batch even when rBusy has spare slot; rIdle gets it
+    const o3 = await createReadyOrder(cust.token, rest.id, rest.token, drop1Lat + 0.011, drop1Lng);
     expect(await attemptDispatchForOrder(o3)).toBe('offered');
     const off3 = await pool.query(`SELECT id, rider_id FROM offers WHERE order_id = $1 AND status = 'pending'`, [o3]);
     expect(off3.rows[0].rider_id).toBe(rIdle.id);

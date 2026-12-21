@@ -25,10 +25,10 @@ export interface BatchCandidate {
  * Finds conservative 2-order batching candidates:
  * - Rider online, reserved_slots < capacity (cap-1 riders naturally excluded), no pending offer,
  *   and holding exactly 1 live non-batched order (READY or PICKED_UP).
- * - Pickup proximity: if existing order is READY, new restaurant is same or <=300m of existing restaurant;
- *   if existing order is PICKED_UP, new restaurant is <=500m of rider's current position.
- * - Drop proximity: new drop <=1.5km from existing order's drop.
- * - Detour fairness: rider's distance to new restaurant <= nearestFreeRiderDist + 300m.
+ * - Pickup proximity: if existing order is READY, new restaurant is same or <=150m of existing restaurant;
+ *   if existing order is PICKED_UP, new restaurant is <=150m of rider's current position.
+ * - Drop proximity: new drop <=1.0km from existing order's drop.
+ * - Detour fairness: rider's distance to new restaurant <= nearestFreeRiderDist + 150m.
  */
 export async function findBatchCandidates(input: BatchCandidateInput): Promise<BatchCandidate[]> {
   if (!config.BATCHING_ENABLED) return [];
@@ -114,22 +114,22 @@ export async function findBatchCandidates(input: BatchCandidateInput): Promise<B
   for (let i = 0; i < rawRows.length; i++) {
     const row = rawRows[i];
 
-    // Drop proximity <= 1.5 km
+    // Drop proximity <= 1.0 km
     const dropGapKm = haversineKm(
       input.deliveryLat,
       input.deliveryLng,
       row.existing_drop_lat,
       row.existing_drop_lng
     );
-    if (dropGapKm > 1.5) continue;
+    if (dropGapKm > 1.0) continue;
 
     const geo = geoPositions[i];
     const riderLat = geo ? Number(geo[1]) : row.rider_db_lat;
     const riderLng = geo ? Number(geo[0]) : row.rider_db_lng;
     const riderToNewRestKm = haversineKm(riderLat, riderLng, input.restLat, input.restLng);
 
-    // Detour bound <= nearestFreeDist + 300 m
-    if (Number.isFinite(nearestFreeDistKm) && riderToNewRestKm > nearestFreeDistKm + 0.3) {
+    // Detour bound <= nearestFreeDist + 150 m
+    if (Number.isFinite(nearestFreeDistKm) && riderToNewRestKm > nearestFreeDistKm + 0.15) {
       continue;
     }
 
@@ -138,10 +138,10 @@ export async function findBatchCandidates(input: BatchCandidateInput): Promise<B
       const restDistKm = sameRestaurant
         ? 0
         : haversineKm(input.restLat, input.restLng, row.existing_rest_lat, row.existing_rest_lng);
-      if (!sameRestaurant && restDistKm > 0.3) continue;
+      if (!sameRestaurant && restDistKm > 0.15) continue;
     } else {
-      // Already carrying existing order (PICKED_UP): new restaurant must be <= 500 m from rider
-      if (riderToNewRestKm > 0.5) continue;
+      // Already carrying existing order (PICKED_UP): new restaurant must be <= 150 m from rider
+      if (riderToNewRestKm > 0.15) continue;
     }
 
     candidates.push({
