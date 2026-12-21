@@ -339,7 +339,7 @@ describe('Phase 6: Live Tracking (SSE) & ETA', () => {
     const secondEta = stream1.events.filter((e) => e.event === 'eta').at(-1)!;
     expect(Number(secondEta.data.eta_seconds)).toBeLessThan(firstEtaSec);
 
-    // Check GET /api/orders/:id exposes eta_seconds, eta_at, eta_state
+    // Check GET /api/orders/:id exposes eta_seconds, eta_at, eta_state and recomputes when cached ETA > 10s old
     const orderDetailRes = await app.inject({
       method: 'GET',
       url: `/api/orders/${order.id}`,
@@ -348,6 +348,21 @@ describe('Phase 6: Live Tracking (SSE) & ETA', () => {
     expect(orderDetailRes.statusCode).toBe(200);
     expect(orderDetailRes.json().eta_seconds).toBe(Number(secondEta.data.eta_seconds));
     expect(orderDetailRes.json().eta_state).toBe('en_route_to_customer');
+
+    // Backdate cached ETA updated_at by 15s and store sentinel 550 -> GET /api/orders/:id recomputes it
+    const staleTimestamp = new Date(Date.now() - 15_000).toISOString();
+    await redis.hset(`order:${order.id}:eta`, {
+      eta_seconds: '550',
+      updated_at: staleTimestamp,
+    });
+    const refreshedDetail = await app.inject({
+      method: 'GET',
+      url: `/api/orders/${order.id}`,
+      headers: { authorization: `Bearer ${cust.token}` },
+    });
+    expect(refreshedDetail.statusCode).toBe(200);
+    expect(refreshedDetail.json().eta_seconds).not.toBe(550);
+    expect(refreshedDetail.json().eta_seconds).toBeLessThan(550);
 
     // Capture lastEventId, disconnect stream1, verify subscriber cleanup
     const lastId = stream1.events.at(-1)!.id!;

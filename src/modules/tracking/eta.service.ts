@@ -249,16 +249,34 @@ export async function recomputeAndStoreOrderEta(
   return computed;
 }
 
+const ETA_CACHE_TTL_MS = 10_000;
+
 export async function getOrderEta(
   order: OrderRow
 ): Promise<{ eta_seconds: number | null; eta_at: string | null; eta_state: string | null }> {
   const cached = await redis.hgetall(orderEtaRedisKey(order.id));
+  const isTerminal = order.status === 'DELIVERED' || order.status === 'CANCELLED';
+
   if (cached.eta_seconds !== undefined && cached.eta_state !== undefined) {
-    return {
-      eta_seconds: Number(cached.eta_seconds),
-      eta_at: cached.eta_at ? cached.eta_at : null,
-      eta_state: cached.eta_state,
-    };
+    if (isTerminal) {
+      const expectedState = order.status === 'DELIVERED' ? 'delivered' : 'cancelled';
+      if (cached.eta_state === expectedState) {
+        return {
+          eta_seconds: Number(cached.eta_seconds),
+          eta_at: cached.eta_at ? cached.eta_at : null,
+          eta_state: cached.eta_state,
+        };
+      }
+    } else if (cached.updated_at) {
+      const ageMs = Date.now() - Date.parse(cached.updated_at);
+      if (Number.isFinite(ageMs) && ageMs <= ETA_CACHE_TTL_MS) {
+        return {
+          eta_seconds: Number(cached.eta_seconds),
+          eta_at: cached.eta_at ? cached.eta_at : null,
+          eta_state: cached.eta_state,
+        };
+      }
+    }
   }
 
   const computed = await recomputeAndStoreOrderEta(order.id);

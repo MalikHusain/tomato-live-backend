@@ -7,6 +7,7 @@ import { logger } from '../../common/logger';
 import { config } from '../../config';
 import { pool, withTx } from '../../db/pool';
 import { OrderRow } from '../orders/stateMachine';
+import { computeEta } from '../tracking/eta.service';
 
 const MAX_WEBHOOK_AGE_SECONDS = 300;
 
@@ -165,12 +166,27 @@ export async function processPaymentWebhook(
       return { duplicate: false, alreadyPaid: true, updatedOrder: order };
     }
 
+    const restRes = await client.query<{ lat: number; lng: number }>(
+      `SELECT lat, lng FROM users WHERE id = $1`,
+      [order.restaurant_id]
+    );
+    const restCoords = restRes.rows[0] ?? { lat: order.delivery_lat, lng: order.delivery_lng };
+    const initialEta = computeEta({
+      status: order.status,
+      restaurantLat: restCoords.lat,
+      restaurantLng: restCoords.lng,
+      deliveryLat: order.delivery_lat,
+      deliveryLng: order.delivery_lng,
+    });
+
     const updatedRes = await client.query<OrderRow>(
       `UPDATE orders
-       SET payment_status = 'paid', version = version + 1
+       SET payment_status = 'paid',
+           promised_eta_at = now() + make_interval(secs => $2),
+           version = version + 1
        WHERE id = $1
        RETURNING *`,
-      [order.id]
+      [order.id, initialEta.eta_seconds]
     );
     const updatedOrder = updatedRes.rows[0];
 

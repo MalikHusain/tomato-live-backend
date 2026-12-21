@@ -233,6 +233,7 @@ describe('Phase 3: Payments Webhook & Mock Provider', () => {
 
   it('dedupes sequential and 20 parallel replays, keeps PLACED until restaurant accepts, and unlocks ACCEPTED', async () => {
     const order = await createTestOrder(180);
+    expect(order.promised_eta_at).toBeNull();
 
     // Unpaid ACCEPT -> 409 PAYMENT_REQUIRED
     const earlyAccept = await app.inject({
@@ -300,11 +301,14 @@ describe('Phase 3: Payments Webhook & Mock Provider', () => {
     );
     expect(orderEvtCount.rows[0].c).toBe(1);
 
-    // Order is paid, STILL in PLACED (not auto-accepted)
-    const orderCheck = await pool.query('SELECT status, payment_status FROM orders WHERE id = $1', [
-      order.id,
-    ]);
-    expect(orderCheck.rows[0]).toEqual({ status: 'PLACED', payment_status: 'paid' });
+    // Order is paid, STILL in PLACED (not auto-accepted), and promised_eta_at is now set
+    const orderCheck = await pool.query(
+      'SELECT status, payment_status, promised_eta_at FROM orders WHERE id = $1',
+      [order.id]
+    );
+    expect(orderCheck.rows[0].status).toBe('PLACED');
+    expect(orderCheck.rows[0].payment_status).toBe('paid');
+    expect(orderCheck.rows[0].promised_eta_at).not.toBeNull();
 
     // Now restaurant ACCEPT succeeds!
     const acceptRes = await app.inject({

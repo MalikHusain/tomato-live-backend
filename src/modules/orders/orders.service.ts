@@ -211,11 +211,11 @@ export async function createOrderIdempotent(
       const insertRes = await client.query<OrderRow>(
         `INSERT INTO orders (
            customer_id, restaurant_id, items, total, delivery_fee, surge_multiplier,
-           delivery_lat, delivery_lng, status, payment_status, payment_id, promised_eta_at
+           delivery_lat, delivery_lng, status, payment_status, payment_id
          )
          VALUES (
            $1, $2, $3::jsonb, $4, $5, $6,
-           $7, $8, 'PLACED', 'unpaid', $9, now() + interval '35 minutes'
+           $7, $8, 'PLACED', 'unpaid', $9
          )
          RETURNING *`,
         [
