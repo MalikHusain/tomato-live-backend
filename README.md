@@ -5,40 +5,292 @@
 > An async BullMQ dispatch worker offers READY orders to the nearest rider (Redis GEO) with 30 s offers, made race-safe by row locks, a partial unique index and atomic capacity reservation.
 > SSE live tracking with a continuously updated ETA, a tool-calling AI support agent grounded in real order data, tests, a 100-rider simulator, rate limiting and batching/surge bonuses.
 
+**Live Deployed URL**: `https://<YOUR_LIVE_HOST>` *(update after VPS deployment)*  
+**Interactive OpenAPI Docs**: `https://<YOUR_LIVE_HOST>/docs` (JSON spec at `/docs/json`)
+
 ---
 
-## Running Integration Tests
-Start PostgreSQL and Redis first, then run the sequential test suite (`vitest` with `fileParallelism: false`):
+## Table of Contents
+1. [Features vs Rubric](#features-vs-rubric)
+2. [Quick Start (Local Docker)](#quick-start-local-docker)
+3. [Environment Variables](#environment-variables)
+4. [Authentication & Role Matrix](#authentication--role-matrix)
+5. [Error Format & Stable Machine Codes](#error-format--stable-machine-codes)
+6. [Design Decisions & Interpretations](#design-decisions--interpretations)
+7. [API Reference & `curl` Examples](#api-reference--curl-examples)
+8. [Live SSE Tracking Contract (`GET /api/orders/:id/track`)](#live-sse-tracking-contract-get-apiordersidtrack)
+9. [AI Support & Delay Classification (`POST /api/support/ask`)](#ai-support--delay-classification-post-apisupportask)
+10. [Running Tests, Smoke Test, and Concurrency Simulator](#running-tests-smoke-test-and-concurrency-simulator)
+11. [Deployment Guide (Always-On VPS + Caddy Auto-HTTPS)](#deployment-guide-always-on-vps--caddy-auto-https)
+
+---
+
+## Features vs Rubric
+
+| Area | Pts | Implemented Capabilities |
+|---|---:|---|
+| API design & auth | 10 | JWT HS256 (`customer`, `restaurant`, `rider`, `admin`), ownership guards (401 vs 403), Zod validation (`fastify-type-provider-zod`), OpenAPI at `/docs`, `/health` (DB + Redis) |
+| State machine & idempotency | 15 | Single `TRANSITION_TABLE` in `stateMachine.ts`, optimistic `WHERE id=$1 AND status=$expected`, atomic `order_events`, concurrent `Idempotency-Key` with `422 IDEMPOTENCY_KEY_REUSED`, lenient payload parsing |
+| Location store | 10 | Redis-only hot path (single pipeline: `GEOADD` + `ZADD` + `HSET`), stale & teleport filters, batched `UNNEST` history writer, 60 s ZSET offline sweeper, `GEOSEARCH` |
+| Dispatch under concurrency | 20 | BullMQ async queue + `order -> offer -> rider` lock order, partial unique index (`pending`/`accepted`), atomic `reserved_slots < capacity` + `CHECK`, DB-clock `expires_at > now()`, DB sweepers, `/api/admin/invariants` |
+| Realtime tracking & ETA | 15 | Hijacked SSE (`X-Accel-Buffering: no`, Caddy `flush_interval -1`), ref-counted Redis pub/sub, Redis Stream `Last-Event-ID` replay, 1/s location throttle, smoothed Haversine × 1.3 road ETA |
+| Payment webhook | 10 | Pre-JSON raw-body capture, HMAC-SHA256 `timingSafeEqual`, ±300 s anti-replay timestamp check, PK-deduped transactional `payment_events`, exact amount verification |
+| AI support | 10 | Pluggable `LlmProvider` (`GeminiProvider` + `MockProvider`), 5 ownership-enforced tools, negation-aware grounding guard, deterministic keyword fallback, 8-reason delay classifier |
+| Engineering | 10 | Multi-stage non-root `Dockerfile`, isolated `docker-compose.test.yml`, 7 Vitest suites, `scripts/smoke.sh`, external `scripts/simulate.ts` |
+
+---
+
+## Quick Start (Local Docker)
+
 ```bash
-npm run test:infra
-npm test
+cp .env.example .env
+# Edit .env if testing locally on non-default ports or enabling EVAL_ENABLED=true
+docker compose up -d --build
+curl -fsS http://localhost/health
 ```
 
-## Running the Load & Concurrency Simulator
-Runs an external-only simulation (100 riders capacity 2, 300 orders over 2 minutes by default `--orders 200`, using only public HTTP routes + tokens):
+Run the end-to-end smoke script against the running Docker stack:
 ```bash
-npm run simulate -- --base http://127.0.0.1:3000 --riders 100 --orders 300 --minutes 2 --report-out docs/simulation-report.md
+bash scripts/smoke.sh http://localhost
 ```
-Against a live deployment (optionally append `--admin-token <ADMIN_JWT>` to query `/api/admin/invariants` at the end):
+
+For local Node development without building the app container:
 ```bash
-npm run simulate -- --base https://<YOUR_LIVE_HOST> --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test
+npm install
+npm run test:infra        # starts isolated Postgres (5433) + Redis (6380) via docker-compose.test.yml
+npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
+```
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `3000` | HTTP server port |
+| `HOST` | `0.0.0.0` | HTTP bind host |
+| `NODE_ENV` | `development` | `development`, `test`, or `production` (enforces strict secret validation) |
+| `LOG_LEVEL` | `info` | Pino log level (`fatal`..`silent`) |
+| `ROLE` | `all` | Process role: `all`, `api`, or `worker` |
+| `DOMAIN` | `:80` | Caddy site address (set to `<ip>.sslip.io` or domain for auto HTTPS) |
+| `DATABASE_URL` | `postgres://tomato:tomato@localhost:5432/tomato_live` | PostgreSQL connection URL |
+| `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
+| `BULLMQ_PREFIX` | `tomato` | Redis key prefix for BullMQ queues |
+| `JWT_SECRET` | dev default in non-prod | **Required in production**: non-default secret ≥ 32 chars |
+| `JWT_EXPIRES_IN` | `7d` | JWT expiry (`jsonwebtoken` duration) |
+| `EVAL_ENABLED` | `false` | Enables `POST /api/eval/actors` when `true` (`404` otherwise) |
+| `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` (dev/test) | **Required explicitly in production** (`whsec_aiopen_r2_test` on grading deployments) |
+| `MOCK_AUTO_PAY` | `false` | Automatically triggers internal signed mock payment after order creation |
+| `CORS_ORIGIN` | `*` | Allowed CORS origin (`*` or comma-separated origins) |
+| `BODY_LIMIT_BYTES` | `102400` | Max HTTP JSON body size (100 KB default) |
+| `OFFER_TTL_SECONDS` | `30` | Rider offer acceptance deadline (evaluated via Postgres `now()`) |
+| `OFFLINE_AFTER_SECONDS` | `60` | Silence duration before offline sweeper drops rider from GEO |
+| `DISPATCH_CONCURRENCY` | `10` | BullMQ worker concurrency for dispatch and expiry workers |
+| `DISPATCH_RADIUS_KM` | `5` | Initial `GEOSEARCH` radius around restaurant (expands to 8 km and 10 km) |
+| `DISPATCH_EXCLUSION_COOLDOWN_SECONDS` | `5` | Cooldown before clearing offer exclusions when all nearby riders declined/timed out |
+| `LLM_API_KEY` | `""` | Optional Gemini API key; when empty/failing, deterministic fallback handles support queries |
+| `LLM_MODEL` | `gemini-2.5-flash` | Gemini model ID for REST `generateContent` tool calling |
+| `DELAY_PAYMENT_THRESHOLD_SEC` | `180` | `created_at -> paid_at` delay threshold |
+| `DELAY_PREP_THRESHOLD_SEC` | `600` | `accepted_at -> ready_at` prep threshold |
+| `DELAY_NO_RIDER_THRESHOLD_SEC` | `180` | `ready_at -> assigned_at` threshold when no rider accepted |
+| `DELAY_SLOW_ACCEPT_OFFERS` | `2` | Expired/rejected offers threshold for `SLOW_RIDER_ACCEPTANCE` |
+| `DELAY_TRAVEL_BUFFER_SEC` | `180` | Excess travel buffer for `RIDER_TRAVEL_DELAY` |
+| `RATE_LIMIT_ENABLED` | `false` | Bonus feature flag (Phase 10) |
+| `SURGE_ENABLED` | `false` | Bonus feature flag (Phase 10) |
+| `BATCHING_ENABLED` | `false` | Bonus feature flag (Phase 10) |
+
+---
+
+## Authentication & Role Matrix
+
+| Route | Unauth | `customer` | `restaurant` | `rider` | `admin` |
+|---|---|---|---|---|---|
+| `GET /health`, `GET /docs` | Yes | Yes | Yes | Yes | Yes |
+| `POST /api/auth/register`, `/login` | Yes | Yes | Yes | Yes | Yes |
+| `POST /api/eval/actors` (`EVAL_ENABLED=true`) | Yes | Yes | Yes | Yes | Yes |
+| `POST /api/payments/webhook` (HMAC signed) | Yes | — | — | — | — |
+| `POST /api/orders` | 401 | Own | 403 | 403 | 403 |
+| `GET /api/orders`, `GET /api/orders/:id` | 401 | Own | Own | Assigned | Any |
+| `POST /api/orders/:id/status` | 401 | 403 | `ACCEPTED`/`READY` (own) | `PICKED_UP`/`DELIVERED` (assigned) | Any legal |
+| `POST /api/orders/:id/cancel` | 401 | Own (`PLACED`/`ACCEPTED`) | Own (`PLACED`/`ACCEPTED`) | 403 | Up to `READY` |
+| `POST /api/payments/mock/:orderId/succeed` | 401 | Own | 403 | 403 | Any |
+| `POST /api/riders/:id/location`, `/online`, `/offline` | 401 | 403 | 403 | Self (`:id`) | Presence only (`/online`, `/offline`) |
+| `GET /api/riders/:id/offers`, `POST .../accept`, `.../reject` | 401 | 403 | 403 | Self (`:id`) | 403 |
+| `GET /api/orders/:id/track` (SSE; Bearer or `?token=`) | 401 | Own | Own | Assigned | Any |
+| `POST /api/support/ask` | 401 | Own | 403 | 403 | Any |
+| `GET /api/admin/*`, `POST /api/support/classify` | 401 | 403 | 403 | 403 | Any |
+
+---
+
+## Error Format & Stable Machine Codes
+
+Every error response (including validation, `404`, `413`, `500`, auth, and SSE setup failures before streaming begins) returns:
+```json
+{
+  "error": {
+    "code": "ILLEGAL_TRANSITION",
+    "message": "Cannot transition order from DELIVERED to CANCELLED",
+    "details": {},
+    "request_id": "7f3c9f1a-..."
+  }
+}
+```
+
+| HTTP | Code | Meaning |
+|---:|---|---|
+| 400 | `BAD_REQUEST` / `VALIDATION_ERROR` | Invalid JSON, schema mismatch, or missing `Idempotency-Key` |
+| 400 | `STALE_SIGNATURE` | Webhook timestamp `t` outside ±300 s window |
+| 401 | `UNAUTHORIZED` / `INVALID_CREDENTIALS` | Missing/invalid JWT or wrong email/password |
+| 401 | `INVALID_SIGNATURE` | Missing, malformed, or mismatched `X-Signature` HMAC |
+| 403 | `FORBIDDEN` | Authenticated user lacks required role or resource ownership |
+| 404 | `NOT_FOUND` / `ORDER_NOT_FOUND` / `OFFER_NOT_FOUND` / `RIDER_NOT_FOUND` / `RESTAURANT_NOT_FOUND` / `USER_NOT_FOUND` | Resource does not exist (or `/api/eval/actors` disabled) |
+| 409 | `ILLEGAL_TRANSITION` | Transition disallowed by `TRANSITION_TABLE` or concurrently modified |
+| 409 | `PAYMENT_REQUIRED` | Restaurant attempted `ACCEPTED` before `payment_status = 'paid'` |
+| 409 | `OFFER_EXPIRED` | Offer already expired (per DB `now()`), rejected, cancelled, or claimed |
+| 409 | `EMAIL_EXISTS` | Duplicate email on registration |
+| 413 | `PAYLOAD_TOO_LARGE` | Request body exceeded `BODY_LIMIT_BYTES` |
+| 422 | `IDEMPOTENCY_KEY_REUSED` | Same `Idempotency-Key` sent with a different request payload |
+| 422 | `AMOUNT_MISMATCH` | Webhook `data.amount` does not match order `total` (neither major nor `× 100` minor units) |
+| 502 | `WEBHOOK_DELIVERY_FAILED` | Mock payment provider failed to reach internal webhook |
+
+---
+
+## Design Decisions & Interpretations
+
+1. **Payment gates `ACCEPTED`, webhook does not auto-accept**: `POST /api/payments/webhook` sets `payment_status = 'paid'` and computes `promised_eta_at`, keeping order status at `PLACED`. The restaurant explicitly transitions `PLACED -> ACCEPTED` (returning `409 PAYMENT_REQUIRED` if unpaid).
+2. **Webhook status semantics (`200` duplicate vs `4xx` forged/stale/mismatch)**:
+   - Replayed event `id`s return `200 {"received": true, "duplicate": true}` inside a transaction without side effects so payment providers stop retrying.
+   - Missing/invalid `X-Signature` is verified against the **raw request bytes** *before* JSON parsing and returns `401 INVALID_SIGNATURE`. Old timestamps (`> 300 s`) return `400 STALE_SIGNATURE`.
+   - `404` / `422` errors roll back the `payment_events` transaction so corrected retries with the same event ID are not permanently burned.
+3. **`total` vs `delivery_fee`**: `orders.total` equals exact `sum(price * quantity)` with zero tax/fees mixed in so it matches payment webhook `data.amount` directly; surge/delivery fees are stored in `delivery_fee` and `surge_multiplier`.
+4. **Seeded / silent riders expire after 60 s**: Riders seeded via `/api/eval/actors` start online in Redis GEO/lastseen with `seeded=1` (first real ping skips the >150 km/h teleport filter). If a rider does not ping for `OFFLINE_AFTER_SECONDS` (default 60 s), the offline sweeper removes them from `riders:geo`, sets `is_online=false`, and expires their pending offers.
+5. **ETA Formula**:
+   - Road distance = `haversineKm * 1.3`.
+   - Speed = EMA-smoothed rider speed clamped to `8–35 km/h` (default `20 km/h`).
+   - Pre-pickup: `rider->restaurant travel + max(0, remaining prep buffer) + restaurant->customer travel`. Before assignment (`eta_state = "searching"`), adds an assumed 5-minute pickup arrival buffer. After `PICKED_UP`: `rider->customer travel` only (clamped `0–60 s` within 100 m; never negative).
+   - Output ETA is EMA-smoothed during tracking pings and also recomputed on read in `GET /api/orders/:id` if cached ETA is >10 s stale.
+
+---
+
+## API Reference & `curl` Examples
+
+Assume `BASE="http://localhost:3000"` (or `https://<YOUR_LIVE_HOST>`).
+
+### Health & Docs
+```bash
+curl -sS "$BASE/health"
+curl -sS "$BASE/docs/json" | head -c 300
+```
+
+### Auth & Eval Seeding
+```bash
+# Register
+curl -sS -X POST "$BASE/api/auth/register" \
+  -H "Content-Type: application/json" \
+  -d '{"role":"customer","name":"Asha","email":"asha@example.com","password":"password123"}'
+
+# Login
+curl -sS -X POST "$BASE/api/auth/login" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"asha@example.com","password":"password123"}'
+
+# Profile
+curl -sS "$BASE/api/auth/me" -H "Authorization: Bearer $CUST_TOK"
+
+# Seed eval actors (requires EVAL_ENABLED=true)
+curl -sS -X POST "$BASE/api/eval/actors" \
+  -H "Content-Type: application/json" \
+  -d '{"riders":5,"restaurants":1,"customers":2,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
+```
+
+### Orders
+```bash
+# Create order (Idempotency-Key required)
+curl -sS -X POST "$BASE/api/orders" \
+  -H "Authorization: Bearer $CUST_TOK" \
+  -H "Idempotency-Key: order-key-001" \
+  -H "Content-Type: application/json" \
+  -d "{\"restaurant_id\":\"$REST_ID\",\"items\":[{\"name\":\"Biryani\",\"price\":250,\"quantity\":2}],\"delivery\":{\"lat\":12.98,\"lng\":77.60}}"
+
+# List orders (filtered to actor's scope)
+curl -sS "$BASE/api/orders" -H "Authorization: Bearer $CUST_TOK"
+
+# Get order details (+ payment_status, rider, eta_seconds, timeline)
+curl -sS "$BASE/api/orders/$ORDER_ID" -H "Authorization: Bearer $CUST_TOK"
+
+# Restaurant accepts -> prepares -> marks READY
+curl -sS -X POST "$BASE/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $REST_TOK" -H "Content-Type: application/json" -d '{"status":"ACCEPTED"}'
+curl -sS -X POST "$BASE/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $REST_TOK" -H "Content-Type: application/json" -d '{"status":"READY"}'
+
+# Rider marks PICKED_UP -> DELIVERED
+curl -sS -X POST "$BASE/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RIDER_TOK" -H "Content-Type: application/json" -d '{"status":"PICKED_UP"}'
+curl -sS -X POST "$BASE/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $RIDER_TOK" -H "Content-Type: application/json" -d '{"status":"DELIVERED"}'
+
+# Cancel (customer/restaurant while PLACED/ACCEPTED; admin up to READY)
+curl -sS -X POST "$BASE/api/orders/$ORDER_ID/cancel" \
+  -H "Authorization: Bearer $CUST_TOK"
+```
+
+### Payments & OpenSSL Webhook Signing
+```bash
+# Option A: Trigger mock payment provider (posts real signed HTTP webhook internally)
+curl -sS -X POST "$BASE/api/payments/mock/$ORDER_ID/succeed" \
+  -H "Authorization: Bearer $CUST_TOK"
+
+# Option B: Sign and send a webhook manually with openssl
+SECRET="whsec_aiopen_r2_test"
+BODY="{\"id\":\"evt_manual_1\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"$ORDER_ID\",\"amount\":500}}"
+TS=$(date +%s)
+SIG=$(printf '%s' "${TS}.${BODY}" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* //')
+curl -sS -X POST "$BASE/api/payments/webhook" \
+  -H "Content-Type: application/json" \
+  -H "X-Signature: t=${TS},v1=${SIG}" \
+  -d "$BODY"
+```
+
+### Riders & Dispatch Offers
+```bash
+# Rider GPS location ping (hot path = 1 Redis pipeline, 0 SQL queries)
+curl -sS -X POST "$BASE/api/riders/$RIDER_ID/location" \
+  -H "Authorization: Bearer $RIDER_TOK" -H "Content-Type: application/json" \
+  -d '{"lat":12.9725,"lng":77.5955,"speed":22,"heading":90}'
+
+# Explicit presence controls
+curl -sS -X POST "$BASE/api/riders/$RIDER_ID/online" -H "Authorization: Bearer $RIDER_TOK"
+curl -sS -X POST "$BASE/api/riders/$RIDER_ID/offline" -H "Authorization: Bearer $RIDER_TOK"
+
+# Poll pending unexpired offers & accept / reject
+curl -sS "$BASE/api/riders/$RIDER_ID/offers" -H "Authorization: Bearer $RIDER_TOK"
+curl -sS -X POST "$BASE/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" -H "Authorization: Bearer $RIDER_TOK"
+curl -sS -X POST "$BASE/api/riders/$RIDER_ID/offers/$OFFER_ID/reject" -H "Authorization: Bearer $RIDER_TOK"
+```
+
+### Admin & Ops
+```bash
+curl -sS "$BASE/api/admin/invariants" -H "Authorization: Bearer $ADMIN_TOK"
+curl -sS "$BASE/api/admin/riders/nearby?lat=12.9716&lng=77.5946&radius=5" -H "Authorization: Bearer $ADMIN_TOK"
+curl -sS "$BASE/api/admin/delays" -H "Authorization: Bearer $ADMIN_TOK"
+curl -sS -X POST "$BASE/api/support/classify" \
+  -H "Authorization: Bearer $ADMIN_TOK" -H "Content-Type: application/json" -d "{\"order_id\":\"$ORDER_ID\"}"
 ```
 
 ---
 
 ## Live SSE Tracking Contract (`GET /api/orders/:id/track`)
 
-- **Auth**: `Authorization: Bearer <JWT>` header **or** `?token=<JWT>` query parameter (for browser `EventSource`). Allowed for the order's customer, restaurant, assigned rider, or admin. Auth/ownership errors (`401`/`403`/`404`/`429`) return the standard JSON error envelope before streaming starts.
-- **Reconnect Replay**: Supports the standard `Last-Event-ID` header (or `?lastEventId=`) backed by a per-order Redis Stream (`MAXLEN ~100`, 24 h TTL).
-- **Keepalive**: Sends `: ping` SSE comment every 15 s.
-- **Throttling & Terminal Close**: `location` events are throttled to at most 1/sec per order. On `DELIVERED` or `CANCELLED`, a terminal event (`delivered` or `cancelled`) is emitted and the server closes the stream.
+- **Auth**: `Authorization: Bearer <JWT>` **or** `?token=<JWT>` (for browser `EventSource`). Errors return standard JSON before headers hijack.
+- **Reconnect Replay**: Send `Last-Event-ID` (or `?lastEventId=`) backed by Redis Stream (`MAXLEN ~100`, 24 h TTL).
+- **Keepalive & Proxy Buffering**: Emits `: ping` every 15 s; sets `X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`; `Caddyfile` disables buffering (`flush_interval -1`).
+- **Throttling & Terminal Close**: `location` events throttle to ≤1/s per order. On `DELIVERED`/`CANCELLED`, emits terminal `delivered`/`cancelled` event and closes.
 
-### Example `curl -N`
 ```bash
-curl -N -H "Authorization: Bearer $TOKEN" https://HOST/api/orders/$ORDER_ID/track
+curl -N -H "Authorization: Bearer $CUST_TOK" "$BASE/api/orders/$ORDER_ID/track"
 ```
 
-### Sample SSE Frames
 ```text
 id: 1734770000000-0
 event: snapshot
@@ -65,56 +317,98 @@ data: {"order_id":"...","status":"DELIVERED","at":"2026-12-21T10:30:00.000Z"}
 
 ## AI Support & Delay Classification (`POST /api/support/ask`)
 
-- **Tool-calling loop**: Uses `LlmProvider` (`GeminiProvider` via `LLM_API_KEY` + `LLM_MODEL`, 8 s timeout, max 4 iterations) with 5 ownership-enforced tools: `get_latest_order_for_customer`, `get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `get_delay_analysis`.
-- **Grounding guard**: Verifies that at least one tool ran, that any status or numeric ETA in the LLM reply matches the live database/Redis state (within ±3 min for ETA), and that no prompt/secret leaked. On mismatch, replaces the reply with the deterministic template. Missing and foreign orders both return `"I can't find that order."` so order existence is never leaked.
-- **Deterministic fallback**: Runs automatically when `LLM_API_KEY` is unset or the LLM errors/times out, routing tracking vs. delay questions to grounded templates over the same live tools.
+- **Tool-calling loop**: Uses `LlmProvider` (`GeminiProvider` via `LLM_API_KEY` + `LLM_MODEL`, 8 s timeout, max 4 iterations) over 5 ownership-enforced tools: `get_latest_order_for_customer`, `get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `get_delay_analysis`.
+- **Order resolution & prompt safety**: If `order_id` is omitted, extracts a UUID from `question` if present, else resolves to the customer's latest active order (or latest order). Missing and foreign orders both return `"I can't find that order."`. Order/item text is treated strictly as untrusted data.
+- **Negation-aware grounding guard**: Ensures at least one tool executed and any non-negated status or numeric ETA in the LLM reply agrees with live DB/Redis data; otherwise replaces the reply with the deterministic template.
+- **Deterministic fallback**: Runs automatically when `LLM_API_KEY` is unset or on provider error/timeout.
 
-### Example `curl` Requests
 ```bash
-# 1. Where is my order?
-curl -X POST http://localhost:3000/api/support/ask \
-  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+curl -sS -X POST "$BASE/api/support/ask" \
+  -H "Authorization: Bearer $CUST_TOK" \
   -H "Content-Type: application/json" \
   -d '{"question":"Where is my order?","order_id":"<ORDER_UUID>"}'
-
-# 2. Why is it late? (omitting order_id resolves latest active order)
-curl -X POST http://localhost:3000/api/support/ask \
-  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"question":"Why is my order taking so long?"}'
-```
-
-### Example Response
-```json
-{
-  "answer": "Order status is PICKED_UP (payment: paid, placed at 2026-12-21T10:15:00.000Z). A rider is assigned (last ping 0.1 min ago at 12.9750, 77.5950). ETA is about 7 min (420s, state: en_route_to_customer).",
-  "order_id": "<ORDER_UUID>",
-  "status": "PICKED_UP",
-  "tools_used": ["get_order_status", "get_rider_location_and_eta"],
-  "grounded": true,
-  "data": { "order": {}, "tracking": {}, "delay": {} }
-}
 ```
 
 ### Running One Real Gemini Call Locally
 ```bash
 LLM_API_KEY=your_gemini_api_key LLM_MODEL=gemini-2.5-flash npm run dev
-# Then in another terminal, ask about an existing order:
-curl -X POST http://localhost:3000/api/support/ask \
-  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"question":"Where is my order?"}'
 ```
 
-### Delay Classifier Reasons & Default Thresholds
-| Reason | Condition | Env Threshold (default) |
-|---|---|---|
-| `ON_TIME` | Not past `promised_eta_at` and no stage exceeded threshold | — |
-| `PAYMENT_DELAY` | `created_at → PAYMENT_SUCCEEDED` gap exceeded threshold | `DELAY_PAYMENT_THRESHOLD_SEC` (`180` s) |
-| `RESTAURANT_PREP_DELAY` | `accepted_at → ready_at` (or now) exceeded threshold | `DELAY_PREP_THRESHOLD_SEC` (`600` s) |
-| `NO_RIDER_AVAILABLE` | `ready_at → assigned_at` wait with `< N` rejected/expired offers | `DELAY_NO_RIDER_THRESHOLD_SEC` (`180` s) |
-| `SLOW_RIDER_ACCEPTANCE` | `>= N` expired/rejected offers on the order | `DELAY_SLOW_ACCEPT_OFFERS` (`2`) |
-| `RIDER_OFFLINE` | `RIDER_OFFLINE_WARNING` or `rider_offline` offer expiry event | — |
-| `RIDER_TRAVEL_DELAY` | Travel exceeded expected road travel + buffer | `DELAY_TRAVEL_BUFFER_SEC` (`180` s) |
-| `UNKNOWN` | Past `promised_eta_at` with no single threshold exceeded | — |
+### Delay Classifier Reasons (`src/modules/support/delay.ts`)
+`ON_TIME`, `PAYMENT_DELAY`, `RESTAURANT_PREP_DELAY`, `NO_RIDER_AVAILABLE`, `SLOW_RIDER_ACCEPTANCE`, `RIDER_OFFLINE`, `RIDER_TRAVEL_DELAY`, `UNKNOWN`. Dominant contributor is selected by max elapsed delay minutes; background sweeper classifies every 30 s.
 
+---
+
+## Running Tests, Smoke Test, and Concurrency Simulator
+
+```bash
+# 1. Start isolated test Postgres + Redis (uses tmpfs so production volumes are untouched)
+npm run test:infra
+
+# 2. Run all 7 sequential integration & race test suites
+npm test
+
+# 3. Smoke-test a running instance (local or live URL)
+bash scripts/smoke.sh https://<YOUR_LIVE_HOST>
+
+# 4. Run 100-rider / 300-order external concurrency simulator
+npm run simulate -- --base https://<YOUR_LIVE_HOST> --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test
+```
+
+### Local 100-Rider / 300-Order Simulation Result (`docs/simulation-report.md`, Run `53d29611`)
+- **Result**: **PASS** (`300 / 300` orders delivered in `124.0 s`, throughput `145.2 orders/min`)
+- **Zero invariant violations**: `0` double assignments observed, `0` capacity breaches observed, `0` admin DB/Redis invariant violations
+- **Security & idempotency**: `15 / 15` duplicate keys deduped, `15 / 15` forged webhooks rejected (401), `15 / 15` webhook replays deduped, `36 / 36` late accepts rejected (409 `OFFER_EXPIRED`)
+- **READY → assigned latency**:
+  - Overall `p50`: `644 ms`
+  - Overall `p95`: `30740 ms` *(reflects ~12% deliberately ignored offers waiting one 30 s `OFFER_TTL_SECONDS` before moving to the next rider)*
+  - Non-ignored orders (`n=268`): **`p50 = 578 ms`**, **`p95 = 1060 ms`**
+
+---
+
+## Deployment Guide (Always-On VPS + Caddy Auto-HTTPS)
+
+1. **Provision a small always-on Ubuntu 22.04/24.04 VPS** (e.g. 2 vCPU / 2–4 GB RAM) and open ports `22`, `80`, `443` in firewall/security groups. Avoid sleep-on-idle free tiers or metered Redis hosts.
+2. **Install Docker & Docker Compose plugin**:
+   ```bash
+   curl -fsSL https://get.docker.com | sh
+   sudo usermod -aG docker $USER && newgrp docker
+   ```
+3. **Clone the repo & configure `.env`**:
+   ```bash
+   git clone <YOUR_REPO_URL> tomato-live && cd tomato-live
+   cp .env.example .env
+   ```
+   Pick a hostname: either point an `A` record to your VPS public IP or use a free automatic DNS hostname like `<YOUR_VPS_IP>.sslip.io` (e.g., `203.0.113.10.sslip.io`) so Caddy can issue Let's Encrypt TLS certificates automatically.
+   Edit `.env`:
+   ```env
+   NODE_ENV=production
+   DOMAIN=203.0.113.10.sslip.io
+   JWT_SECRET=<paste output of: openssl rand -hex 32>
+   WEBHOOK_SECRET=whsec_aiopen_r2_test
+   EVAL_ENABLED=true
+   LLM_API_KEY=<optional Gemini key>
+   ```
+4. **Boot the production stack**:
+   ```bash
+   docker compose up -d --build
+   docker compose logs -f app caddy
+   ```
+5. **Verify live deployment**:
+   ```bash
+   bash scripts/smoke.sh https://203.0.113.10.sslip.io
+   npm run simulate -- --base https://203.0.113.10.sslip.io --riders 100 --orders 300 --minutes 2 --report-out docs/simulation-report.md
+   ```
+6. **Operations (logs, update, restart, backups)**:
+   - Logs: `docker compose logs -f --tail=200 app`
+   - Update & zero-guess deploy: `git pull && docker compose up -d --build`
+   - Restart: `docker compose restart app`
+   - Postgres backup:
+     ```bash
+     docker compose exec -T postgres pg_dump -U tomato tomato_live > backup_$(date +%F).sql
+     ```
+7. **Keep-It-Up Until 31 Jan Checklist**:
+   - Confirm `restart: always` on all 4 services in `docker-compose.yml` (`postgres`, `redis`, `app`, `caddy`).
+   - Verify Docker log rotation is configured (`/etc/docker/daemon.json` with `max-size: "20m"`, `max-file: "5"`) and monitor disk (`df -h`) so Postgres WAL / logs never fill disk.
+   - Verify Redis runs `--appendonly yes --maxmemory-policy noeviction` (prevents BullMQ eviction errors).
+   - Add an external free HTTP ping check (e.g. UptimeRobot) on `https://<DOMAIN>/health` every 5 minutes.

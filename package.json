@@ -8,7 +8,7 @@
     "build": "tsc && node -e \"const fs=require('fs'),path=require('path');fs.mkdirSync('dist/db/migrations',{recursive:true});for(const f of fs.readdirSync('src/db/migrations'))if(f.endsWith('.sql'))fs.copyFileSync(path.join('src/db/migrations',f),path.join('dist/db/migrations',f))\"",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test:infra": "docker-compose up -d postgres redis",
+    "test:infra": "docker-compose -f docker-compose.test.yml up -d",
     "test": "vitest run",
     "simulate": "tsx src/scripts/simulate.ts"
   },

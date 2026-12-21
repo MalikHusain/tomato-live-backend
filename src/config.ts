@@ -27,42 +27,84 @@ const boolFlag = z
   .optional()
   .transform((v) => v === 'true' || v === '1');
 
-const envSchema = z.object({
-  PORT: z.coerce.number().int().positive().default(3000),
-  HOST: z.string().default('0.0.0.0'),
-  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
-  ROLE: z.enum(['all', 'api', 'worker']).default('all'),
+const DEV_DEFAULT_JWT_SECRET = 'dev_jwt_secret_change_me_in_production_32chars';
 
-  DATABASE_URL: z.string().min(1).default('postgres://tomato:tomato@localhost:5432/tomato_live'),
-  REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
+const envSchema = z
+  .object({
+    PORT: z.coerce.number().int().positive().default(3000),
+    HOST: z.string().default('0.0.0.0'),
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+    ROLE: z.enum(['all', 'api', 'worker']).default('all'),
 
-  JWT_SECRET: z.string().min(8).default('dev_jwt_secret_change_me_in_production_32chars'),
-  JWT_EXPIRES_IN: z.string().default('7d'),
+    DATABASE_URL: z.string().min(1).default('postgres://tomato:tomato@localhost:5432/tomato_live'),
+    REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
+    BULLMQ_PREFIX: z.string().min(1).default('tomato'),
 
-  EVAL_ENABLED: boolFlag,
-  WEBHOOK_SECRET: z.string().min(1).default('whsec_aiopen_r2_test'),
-  MOCK_AUTO_PAY: boolFlag,
+    JWT_SECRET: z.string().optional(),
+    JWT_EXPIRES_IN: z.string().default('7d'),
 
-  OFFER_TTL_SECONDS: z.coerce.number().positive().default(30),
-  OFFLINE_AFTER_SECONDS: z.coerce.number().positive().default(60),
-  DISPATCH_CONCURRENCY: z.coerce.number().int().positive().default(10),
-  DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
-  DISPATCH_EXCLUSION_COOLDOWN_SECONDS: z.coerce.number().nonnegative().default(5),
+    EVAL_ENABLED: boolFlag,
+    WEBHOOK_SECRET: z.string().optional(),
+    MOCK_AUTO_PAY: boolFlag,
 
-  LLM_API_KEY: z.string().optional().default(''),
-  LLM_MODEL: z.string().default('gemini-2.5-flash'),
+    CORS_ORIGIN: z.string().default('*'),
+    BODY_LIMIT_BYTES: z.coerce.number().int().positive().default(102400),
 
-  DELAY_PAYMENT_THRESHOLD_SEC: z.coerce.number().positive().default(180),
-  DELAY_PREP_THRESHOLD_SEC: z.coerce.number().positive().default(600),
-  DELAY_NO_RIDER_THRESHOLD_SEC: z.coerce.number().positive().default(180),
-  DELAY_SLOW_ACCEPT_OFFERS: z.coerce.number().int().positive().default(2),
-  DELAY_TRAVEL_BUFFER_SEC: z.coerce.number().positive().default(180),
+    OFFER_TTL_SECONDS: z.coerce.number().positive().default(30),
+    OFFLINE_AFTER_SECONDS: z.coerce.number().positive().default(60),
+    DISPATCH_CONCURRENCY: z.coerce.number().int().positive().default(10),
+    DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
+    DISPATCH_EXCLUSION_COOLDOWN_SECONDS: z.coerce.number().nonnegative().default(5),
 
-  RATE_LIMIT_ENABLED: boolFlag,
-  SURGE_ENABLED: boolFlag,
-  BATCHING_ENABLED: boolFlag,
-});
+    LLM_API_KEY: z.string().optional().default(''),
+    LLM_MODEL: z.string().default('gemini-2.5-flash'),
+
+    DELAY_PAYMENT_THRESHOLD_SEC: z.coerce.number().positive().default(180),
+    DELAY_PREP_THRESHOLD_SEC: z.coerce.number().positive().default(600),
+    DELAY_NO_RIDER_THRESHOLD_SEC: z.coerce.number().positive().default(180),
+    DELAY_SLOW_ACCEPT_OFFERS: z.coerce.number().int().positive().default(2),
+    DELAY_TRAVEL_BUFFER_SEC: z.coerce.number().positive().default(180),
+
+    RATE_LIMIT_ENABLED: boolFlag,
+    SURGE_ENABLED: boolFlag,
+    BATCHING_ENABLED: boolFlag,
+  })
+  .superRefine((data, ctx) => {
+    const isProd = data.NODE_ENV === 'production';
+
+    if (isProd) {
+      if (!data.JWT_SECRET || data.JWT_SECRET === DEV_DEFAULT_JWT_SECRET || data.JWT_SECRET.length < 32) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['JWT_SECRET'],
+          message:
+            'In production, JWT_SECRET must be explicitly set, non-default, and at least 32 characters long',
+        });
+      }
+      if (!data.WEBHOOK_SECRET || data.WEBHOOK_SECRET.trim().length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['WEBHOOK_SECRET'],
+          message: 'In production, WEBHOOK_SECRET must be explicitly set via environment variable',
+        });
+      }
+    } else if (data.JWT_SECRET !== undefined && data.JWT_SECRET.length < 8) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['JWT_SECRET'],
+        message: 'JWT_SECRET must be at least 8 characters long',
+      });
+    }
+  })
+  .transform((data) => ({
+    ...data,
+    JWT_SECRET: data.JWT_SECRET ?? DEV_DEFAULT_JWT_SECRET,
+    WEBHOOK_SECRET:
+      data.WEBHOOK_SECRET && data.WEBHOOK_SECRET.trim().length > 0
+        ? data.WEBHOOK_SECRET.trim()
+        : 'whsec_aiopen_r2_test',
+  }));
 
 export type AppConfig = z.infer<typeof envSchema>;
 

@@ -440,4 +440,10 @@ export async function stopRiderPresenceWorkers(): Promise<void> {
     clearInterval(retentionTimer);
     retentionTimer = null;
   }
+
+  // Drain any buffered GPS pings in Redis before closing DB/Redis pools
+  for (let i = 0; i < 20; i++) {
+    const flushed = await flushLocationHistoryBatch().catch(() => 0);
+    if (flushed === 0) break;
+  }
 }

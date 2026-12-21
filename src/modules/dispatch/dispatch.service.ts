@@ -47,6 +47,7 @@ function getDispatchQueue(): Queue<DispatchJobData> {
   if (!dispatchQueue) {
     dispatchQueue = new Queue<DispatchJobData>(DISPATCH_QUEUE_NAME, {
       connection: createRedisClient('bull-dispatch-q'),
+      prefix: config.BULLMQ_PREFIX,
     });
   }
   return dispatchQueue;
@@ -56,6 +57,7 @@ function getExpiryQueue(): Queue<ExpiryJobData> {
   if (!expiryQueue) {
     expiryQueue = new Queue<ExpiryJobData>(EXPIRY_QUEUE_NAME, {
       connection: createRedisClient('bull-expiry-q'),
+      prefix: config.BULLMQ_PREFIX,
     });
   }
   return expiryQueue;
@@ -921,6 +923,7 @@ export function startDispatchWorkers(): void {
       },
       {
         connection: createRedisClient('bull-dispatch-w'),
+        prefix: config.BULLMQ_PREFIX,
         concurrency: config.DISPATCH_CONCURRENCY,
       }
     );
@@ -937,6 +940,7 @@ export function startDispatchWorkers(): void {
       },
       {
         connection: createRedisClient('bull-expiry-w'),
+        prefix: config.BULLMQ_PREFIX,
         concurrency: config.DISPATCH_CONCURRENCY,
       }
     );

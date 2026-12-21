@@ -24,10 +24,12 @@ async function main(): Promise<void> {
   logger.info('Database migrations up to date');
 
   let app: Awaited<ReturnType<typeof buildApp>> | null = null;
+  const startedComponents: string[] = [];
 
   if (config.ROLE === 'all' || config.ROLE === 'api') {
     app = await buildApp();
     await app.listen({ port: config.PORT, host: config.HOST });
+    startedComponents.push('http-api', 'sse-gateway');
     logger.info({ port: config.PORT, host: config.HOST }, 'HTTP API server listening');
   }
 
@@ -41,20 +43,51 @@ async function main(): Promise<void> {
     startRiderPresenceWorkers();
     startDispatchWorkers();
     startDelayClassifierWorker();
-    logger.info({ role: config.ROLE }, 'Worker runtime initialized');
+    startedComponents.push(
+      'dispatch-worker',
+      'expiry-worker',
+      'ready-sweeper',
+      'expiry-sweeper',
+      'offline-sweeper',
+      'location-history-batcher',
+      'delay-classifier'
+    );
   }
 
+  logger.info(
+    {
+      nodeEnv: config.NODE_ENV,
+      role: config.ROLE,
+      evalEnabled: config.EVAL_ENABLED,
+      rateLimitEnabled: config.RATE_LIMIT_ENABLED,
+      surgeEnabled: config.SURGE_ENABLED,
+      batchingEnabled: config.BATCHING_ENABLED,
+      llmConfigured: config.LLM_API_KEY.trim().length > 0,
+      bullmqPrefix: config.BULLMQ_PREFIX,
+      components: startedComponents,
+    },
+    'Boot self-check complete'
+  );
+
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, 'Shutting down gracefully');
     try {
+      // 1. Stop accepting new HTTP traffic and close live SSE streams (via Fastify preClose)
+      if (app) await app.close();
+      // 2. Drain BullMQ dispatch/expiry workers and stop background sweepers
       await stopDelayClassifierWorker();
       await stopDispatchWorkers();
+      // 3. Flush remaining buffered rider location history to PostgreSQL
       await stopRiderPresenceWorkers();
-      if (app) await app.close();
+      // 4. Close infrastructure pools last
       await redis.quit();
       await closePool();
     } catch (err) {
       logger.error({ err }, 'Error during shutdown');
+      process.exit(1);
     }
     process.exit(0);
   };

@@ -10,6 +10,7 @@ import {
 } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { registerErrorHandlers } from './common/errors';
+import { loggerOptions } from './common/logger';
 import { config } from './config';
 import { pool } from './db/pool';
 import { redis } from './db/redis';
@@ -26,11 +27,62 @@ import { closeTrackingSubscribers, initTrackingHooks } from './modules/tracking/
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
-    logger: {
-      level: config.LOG_LEVEL,
-    },
+    logger: loggerOptions,
+    bodyLimit: config.BODY_LIMIT_BYTES,
+    trustProxy: true,
     forceCloseConnections: 'idle',
-    genReqId: () => crypto.randomUUID(),
+    requestIdHeader: 'x-request-id',
+    genReqId: (req) => {
+      const incoming = req.headers['x-request-id'];
+      if (typeof incoming === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(incoming.trim())) {
+        return incoming.trim();
+      }
+      return crypto.randomUUID();
+    },
+  });
+
+  const allowedOrigins = config.CORS_ORIGIN.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  app.addHook('onRequest', async (request, reply) => {
+    const reqOrigin = request.headers.origin;
+    const allowOrigin =
+      allowedOrigins.includes('*')
+        ? '*'
+        : reqOrigin && allowedOrigins.includes(reqOrigin)
+          ? reqOrigin
+          : undefined;
+
+    if (allowOrigin) {
+      reply.header('Access-Control-Allow-Origin', allowOrigin);
+      if (allowOrigin !== '*') {
+        reply.header('Vary', 'Origin');
+      }
+      reply.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      reply.header(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Idempotency-Key, X-Signature, Last-Event-ID, X-Request-Id'
+      );
+      reply.header(
+        'Access-Control-Expose-Headers',
+        'X-Request-Id, Idempotent-Replay, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining'
+      );
+    }
+
+    if (request.method === 'OPTIONS') {
+      return reply.status(204).send();
+    }
+  });
+
+  app.addHook('onSend', async (request, reply, payload) => {
+    reply.header('X-Request-Id', request.id);
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('X-XSS-Protection', '0');
+    reply.header('Permissions-Policy', 'geolocation=()');
+    return payload;
   });
 
   app.setValidatorCompiler(validatorCompiler);

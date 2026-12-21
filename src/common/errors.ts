@@ -86,9 +86,11 @@ export function registerErrorHandlers(app: FastifyInstance): void {
             ? 'FORBIDDEN'
             : fastifyErr.statusCode === 404
               ? 'NOT_FOUND'
-              : fastifyErr.statusCode === 429
-                ? 'RATE_LIMIT_EXCEEDED'
-                : 'BAD_REQUEST';
+              : fastifyErr.statusCode === 413
+                ? 'PAYLOAD_TOO_LARGE'
+                : fastifyErr.statusCode === 429
+                  ? 'RATE_LIMIT_EXCEEDED'
+                  : 'BAD_REQUEST';
       return reply
         .status(fastifyErr.statusCode)
         .send(formatErrorBody(code, fastifyErr.message, {}, request.id));

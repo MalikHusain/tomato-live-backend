@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app';
-import { config } from '../src/config';
+import { config, loadConfig } from '../src/config';
 import { runMigrations } from '../src/db/migrate';
 import { closePool, pool } from '../src/db/pool';
 import { redis } from '../src/db/redis';
@@ -170,5 +170,52 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
     } finally {
       config.EVAL_ENABLED = prevEval;
     }
+  });
+
+  it('enforces production config validation, security headers, X-Request-Id, and body limit', async () => {
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgres://u:p@h:5432/db',
+        REDIS_URL: 'redis://localhost:6379',
+      })
+    ).toThrow(/JWT_SECRET|WEBHOOK_SECRET/);
+
+    expect(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'dev_jwt_secret_change_me_in_production_32chars',
+        WEBHOOK_SECRET: 'whsec_prod',
+      })
+    ).toThrow(/JWT_SECRET/);
+
+    const prodCfg = loadConfig({
+      NODE_ENV: 'production',
+      JWT_SECRET: 'a_strong_unique_prod_jwt_secret_over_32_chars',
+      WEBHOOK_SECRET: 'whsec_prod_secret',
+    });
+    expect(prodCfg.EVAL_ENABLED).toBe(false);
+    expect(prodCfg.WEBHOOK_SECRET).toBe('whsec_prod_secret');
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/health',
+      headers: { 'x-request-id': 'req_smoke_123456' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['x-request-id']).toBe('req_smoke_123456');
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['x-frame-options']).toBe('DENY');
+
+    const tooBig = 'a'.repeat(120_000);
+    const largeRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'content-type': 'application/json' },
+      payload: JSON.stringify({ email: 'a@b.com', password: tooBig }),
+    });
+    expect(largeRes.statusCode).toBe(413);
+    expect(largeRes.json().error.code).toBe('PAYLOAD_TOO_LARGE');
+    expect(largeRes.json().error.request_id).toBeTruthy();
   });
 });
