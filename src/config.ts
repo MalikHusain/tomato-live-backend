@@ -27,6 +27,11 @@ const boolFlag = z
   .optional()
   .transform((v) => v === 'true' || v === '1');
 
+const defaultTrueBoolFlag = z
+  .enum(['true', 'false', '1', '0', ''])
+  .optional()
+  .transform((v) => (v === undefined || v === '' ? true : v === 'true' || v === '1'));
+
 const DEV_DEFAULT_JWT_SECRET = 'dev_jwt_secret_change_me_in_production_32chars';
 
 const envSchema = z
@@ -66,9 +71,17 @@ const envSchema = z
     DELAY_SLOW_ACCEPT_OFFERS: z.coerce.number().int().positive().default(2),
     DELAY_TRAVEL_BUFFER_SEC: z.coerce.number().positive().default(180),
 
-    RATE_LIMIT_ENABLED: boolFlag,
-    SURGE_ENABLED: boolFlag,
-    BATCHING_ENABLED: boolFlag,
+    RATE_LIMIT_ENABLED: defaultTrueBoolFlag,
+    SURGE_ENABLED: defaultTrueBoolFlag,
+    BATCHING_ENABLED: defaultTrueBoolFlag,
+    RATE_LIMIT_LOCATION_RPS: z.coerce.number().positive().default(10),
+    RATE_LIMIT_LOCATION_BURST: z.coerce.number().int().positive().default(20),
+    RATE_LIMIT_OFFERS_RPS: z.coerce.number().positive().default(20),
+    RATE_LIMIT_ORDERS_RPM: z.coerce.number().positive().default(60),
+    RATE_LIMIT_STATUS_RPM: z.coerce.number().positive().default(120),
+    RATE_LIMIT_SUPPORT_RPM: z.coerce.number().positive().default(20),
+    RATE_LIMIT_AUTH_RPM: z.coerce.number().positive().default(30),
+    RATE_LIMIT_DEFAULT_RPM: z.coerce.number().positive().default(600),
   })
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';

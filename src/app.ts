@@ -11,6 +11,7 @@ import {
 import { z } from 'zod';
 import { registerErrorHandlers } from './common/errors';
 import { loggerOptions } from './common/logger';
+import { applyRateLimit } from './common/rateLimit';
 import { config } from './config';
 import { pool } from './db/pool';
 import { redis } from './db/redis';
@@ -66,13 +67,15 @@ export async function buildApp(): Promise<FastifyInstance> {
       );
       reply.header(
         'Access-Control-Expose-Headers',
-        'X-Request-Id, Idempotent-Replay, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining'
+        'X-Request-Id, Idempotent-Replay, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset'
       );
     }
 
     if (request.method === 'OPTIONS') {
       return reply.status(204).send();
     }
+
+    await applyRateLimit(request, reply);
   });
 
   app.addHook('onSend', async (request, reply, payload) => {
