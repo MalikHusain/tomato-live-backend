@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { authenticate, requireRole } from '../../common/auth';
 import { AppError } from '../../common/errors';
 import { coordsSchema, errorResponseSchema, latSchema, lngSchema, uuidSchema } from '../../common/schemas';
+import { config } from '../../config';
+import { triggerMockPaymentForOrder } from '../payments/payments.service';
 import {
   createOrderIdempotent,
   getOrderDetails,
@@ -179,6 +181,12 @@ export async function ordersRoutes(app: FastifyInstance): Promise<void> {
         reply.header('Idempotent-Replay', 'true');
         return reply.status(200).send(order);
       }
+
+      if (config.MOCK_AUTO_PAY) {
+        const payRes = await triggerMockPaymentForOrder(app, order.id);
+        order.payment_status = payRes.payment_status as typeof order.payment_status;
+      }
+
       return reply.status(201).send(order);
     }
   );
