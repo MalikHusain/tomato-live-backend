@@ -28,29 +28,43 @@ const webhookBodySchema = z.object({
 });
 
 export async function paymentsRoutes(app: FastifyInstance): Promise<void> {
-  // Encapsulated raw-body JSON parser: preserves exact bytes for HMAC verification
-  // without altering JSON parsing on other route plugins.
-  app.addContentTypeParser(
-    'application/json',
-    { parseAs: 'buffer' },
-    (req, body, done) => {
-      const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
-      req.rawBody = buf;
-      try {
-        const parsed = buf.length === 0 ? {} : JSON.parse(buf.toString('utf8'));
-        done(null, parsed);
-      } catch {
-        const err = new AppError(400, 'BAD_REQUEST', 'Invalid JSON body');
-        done(err, undefined);
-      }
-    }
-  );
+  // Encapsulated raw-body parser: keeps exact wire bytes on request.rawBody WITHOUT
+  // JSON.parse so signature verification runs before any JSON parsing or schema validation.
+  // Must register 'application/json' explicitly to override Fastify's built-in JSON parser,
+  // plus '*' for any non-JSON content-types.
+  const rawBodyParser = (
+    req: { rawBody?: Buffer },
+    body: string | Buffer,
+    done: (err: Error | null, result?: unknown) => void
+  ) => {
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+    req.rawBody = buf;
+    done(null, buf);
+  };
+  app.addContentTypeParser('application/json', { parseAs: 'buffer' }, rawBodyParser);
+  app.addContentTypeParser('*', { parseAs: 'buffer' }, rawBodyParser);
 
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   typed.post(
     '/api/payments/webhook',
     {
+      preValidation: async (request) => {
+        const sigHeader = request.headers['x-signature'];
+        const rawBody = request.rawBody ?? Buffer.alloc(0);
+
+        // Verify signature BEFORE any JSON.parse or Zod schema validation
+        verifyWebhookSignature(
+          typeof sigHeader === 'string' ? sigHeader : undefined,
+          rawBody
+        );
+
+        try {
+          request.body = rawBody.length === 0 ? {} : JSON.parse(rawBody.toString('utf8'));
+        } catch {
+          throw new AppError(400, 'BAD_REQUEST', 'Invalid JSON body');
+        }
+      },
       schema: {
         tags: ['Payments'],
         summary: 'Receive HMAC-SHA256 signed payment webhook (idempotent)',
@@ -74,16 +88,6 @@ export async function paymentsRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (request, reply) => {
-      const sigHeader = request.headers['x-signature'];
-      if (!request.rawBody) {
-        throw new AppError(401, 'INVALID_SIGNATURE', 'Missing raw request body for signature verification');
-      }
-
-      verifyWebhookSignature(
-        typeof sigHeader === 'string' ? sigHeader : undefined,
-        request.rawBody
-      );
-
       const result = await processPaymentWebhook(request.body);
       return reply.status(200).send(result);
     }

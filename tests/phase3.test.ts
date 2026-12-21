@@ -136,6 +136,19 @@ describe('Phase 3: Payments Webhook & Mock Provider', () => {
     // Confirm order remained unpaid
     const check = await pool.query('SELECT payment_status FROM orders WHERE id = $1', [order.id]);
     expect(check.rows[0].payment_status).toBe('unpaid');
+
+    // 6. Forged signature + garbage non-JSON body -> 401 INVALID_SIGNATURE (never 400/422)
+    const garbageForged = await app.inject({
+      method: 'POST',
+      url: '/api/payments/webhook',
+      headers: {
+        'content-type': 'application/json',
+        'x-signature': `t=${now},v1=${'f'.repeat(64)}`,
+      },
+      payload: '{this is not valid json!!!',
+    });
+    expect(garbageForged.statusCode).toBe(401);
+    expect(garbageForged.json().error.code).toBe('INVALID_SIGNATURE');
   });
 
   it('returns 404 for unknown order, 422 on amount mismatch, and 200 ignored on unknown event types', async () => {
@@ -159,9 +172,10 @@ describe('Phase 3: Payments Webhook & Mock Provider', () => {
     expect(unknownRes.statusCode).toBe(404);
     expect(unknownRes.json().error.code).toBe('ORDER_NOT_FOUND');
 
-    // Amount mismatch -> 422 AMOUNT_MISMATCH, order stays unpaid
+    // Amount mismatch -> 422 AMOUNT_MISMATCH, order stays unpaid, and event_id is rolled back
+    const retryableEventId = `evt_${crypto.randomUUID()}`;
     const mismatchBody = JSON.stringify({
-      id: `evt_${crypto.randomUUID()}`,
+      id: retryableEventId,
       type: 'payment.succeeded',
       data: { order_id: order.id, amount: 299 },
     });
@@ -179,6 +193,24 @@ describe('Phase 3: Payments Webhook & Mock Provider', () => {
 
     const check = await pool.query('SELECT payment_status FROM orders WHERE id = $1', [order.id]);
     expect(check.rows[0].payment_status).toBe('unpaid');
+
+    // Retrying the same event_id with the corrected amount succeeds because 422 rolled back payment_events
+    const correctedBody = JSON.stringify({
+      id: retryableEventId,
+      type: 'payment.succeeded',
+      data: { order_id: order.id, amount: 300 },
+    });
+    const correctedRes = await app.inject({
+      method: 'POST',
+      url: '/api/payments/webhook',
+      headers: {
+        'content-type': 'application/json',
+        'x-signature': signWebhookPayload(correctedBody, config.WEBHOOK_SECRET).signatureHeader,
+      },
+      payload: correctedBody,
+    });
+    expect(correctedRes.statusCode).toBe(200);
+    expect(correctedRes.json()).toEqual({ received: true, order_id: order.id });
 
     // Unknown event type -> 200 ignored
     const otherEvtBody = JSON.stringify({
