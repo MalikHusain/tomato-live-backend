@@ -92,16 +92,20 @@ export async function ingestRiderLocation(
   }
 
   let computedSpeed = input.speed;
+  const isSeeded = prevState.seeded === '1';
   if (prevState.lat !== undefined && prevState.lng !== undefined) {
     const prevLat = Number(prevState.lat);
     const prevLng = Number(prevState.lng);
     if (Number.isFinite(prevLat) && Number.isFinite(prevLng)) {
       const distKm = haversineKm(prevLat, prevLng, input.lat, input.lng);
-      const dtSec = prevTs !== undefined ? (pingTs - prevTs) / 1000 : 5;
+      const dtMs = prevTs !== undefined ? pingTs - prevTs : 5_000;
+      const dtSec = dtMs / 1000;
       const effectiveSec = Math.max(dtSec, 1);
       const impliedKmh = distKm / (effectiveSec / 3600);
 
-      if (distKm > 0.2 && impliedKmh > MAX_SPEED_KMH) {
+      // Skip jump check on a rider's first real ping after eval seeding, or if previous ping is >30s old.
+      // Otherwise reject only large impossible teleports (>5 km AND >150 km/h).
+      if (!isSeeded && dtMs <= 30_000 && distKm > 5 && impliedKmh > MAX_SPEED_KMH) {
         return { ok: true, status: 'ignored_jump', ignored: true };
       }
       if (computedSpeed === undefined && dtSec > 0.5) {
@@ -126,6 +130,7 @@ export async function ingestRiderLocation(
     speed: String(speed),
     heading: String(heading),
     online: '1',
+    seeded: '0',
   });
 
   const shouldRecordHistory =

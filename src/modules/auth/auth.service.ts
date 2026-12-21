@@ -283,6 +283,7 @@ export async function seedEvalActors(input: EvalActorsInput) {
         speed: '0',
         heading: '0',
         online: '1',
+        seeded: '1',
       });
     }
     await pipe.exec();

@@ -3,6 +3,7 @@ import { AuthUser, UserRole } from '../../common/auth';
 import { AppError } from '../../common/errors';
 import { publishOrderEvent } from '../../common/events';
 import { withTx } from '../../db/pool';
+import { removeRiderActiveOrder } from '../riders/riders.service';
 
 export const ORDER_STATUSES = [
   'PLACED',
@@ -212,8 +213,16 @@ export async function transitionOrder(
     if (tsCol) {
       setParts.push(`${tsCol} = now()`);
     }
-    if (toStatus === 'CANCELLED' && order.payment_status === 'paid') {
-      setParts.push(`payment_status = 'refunded'`);
+
+    if (toStatus === 'READY') {
+      setParts.push(`dispatch_state = 'pending'`);
+    } else if (toStatus === 'DELIVERED') {
+      setParts.push(`dispatch_state = 'delivered'`);
+    } else if (toStatus === 'CANCELLED') {
+      setParts.push(`dispatch_state = 'cancelled'`);
+      if (order.payment_status === 'paid') {
+        setParts.push(`payment_status = 'refunded'`);
+      }
     }
 
     // Optimistic status guard in WHERE as an explicit second layer behind FOR UPDATE
@@ -272,6 +281,10 @@ export async function transitionOrder(
       payment_status: result.updated.payment_status,
     },
   });
+
+  if ((toStatus === 'DELIVERED' || toStatus === 'CANCELLED') && result.updated.rider_id) {
+    await removeRiderActiveOrder(result.updated.rider_id, result.updated.id);
+  }
 
   if (toStatus === 'READY') {
     if (options.onReadyCommitted) {

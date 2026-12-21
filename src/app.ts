@@ -13,7 +13,10 @@ import { registerErrorHandlers } from './common/errors';
 import { config } from './config';
 import { pool } from './db/pool';
 import { redis } from './db/redis';
+import { adminRoutes } from './modules/admin/admin.routes';
 import { authRoutes } from './modules/auth/auth.routes';
+import { closeDispatchQueues, registerAllDispatchHooks } from './modules/dispatch/dispatch.service';
+import { offersRoutes } from './modules/dispatch/offers.routes';
 import { ordersRoutes } from './modules/orders/orders.routes';
 import { paymentsRoutes } from './modules/payments/payments.routes';
 import { ridersRoutes } from './modules/riders/riders.routes';
@@ -117,10 +120,17 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
   );
 
+  registerAllDispatchHooks();
+  app.addHook('onClose', async () => {
+    await closeDispatchQueues();
+  });
+
   await app.register(authRoutes);
   await app.register(ordersRoutes);
   await app.register(paymentsRoutes);
   await app.register(ridersRoutes);
+  await app.register(offersRoutes);
+  await app.register(adminRoutes);
 
   return app;
 }

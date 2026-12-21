@@ -5,6 +5,11 @@ import { runMigrations } from './db/migrate';
 import { closePool } from './db/pool';
 import { redis } from './db/redis';
 import {
+  registerAllDispatchHooks,
+  startDispatchWorkers,
+  stopDispatchWorkers,
+} from './modules/dispatch/dispatch.service';
+import {
   startRiderPresenceWorkers,
   stopRiderPresenceWorkers,
 } from './modules/riders/riders.service';
@@ -21,14 +26,20 @@ async function main(): Promise<void> {
     logger.info({ port: config.PORT, host: config.HOST }, 'HTTP API server listening');
   }
 
+  if (config.ROLE === 'api') {
+    registerAllDispatchHooks();
+  }
+
   if (config.ROLE === 'all' || config.ROLE === 'worker') {
     startRiderPresenceWorkers();
+    startDispatchWorkers();
     logger.info({ role: config.ROLE }, 'Worker runtime initialized');
   }
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Shutting down gracefully');
     try {
+      await stopDispatchWorkers();
       await stopRiderPresenceWorkers();
       if (app) await app.close();
       await redis.quit();

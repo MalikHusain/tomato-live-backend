@@ -60,13 +60,6 @@ describe('Phase 4: Rider Location Store & Presence', () => {
     }
     const now = Date.now();
 
-    // Force fresh coordinates in Redis via location endpoint (reset prev coords first so no jump block)
-    await redis.del(
-      REDIS_KEYS.riderState(rNear.id),
-      REDIS_KEYS.riderState(rMid.id),
-      REDIS_KEYS.riderState(rFar.id)
-    );
-
     await app.inject({
       method: 'POST',
       url: `/api/riders/${rNear.id}/location`,
@@ -111,7 +104,10 @@ describe('Phase 4: Rider Location Store & Presence', () => {
       url: '/api/eval/actors',
       payload: { riders: 2, restaurants: 0, customers: 1 },
     });
-    const { riders, customers } = seedRes.json();
+    const { riders, customers } = seedRes.json() as {
+      riders: Array<{ id: string; token: string; lat: number; lng: number }>;
+      customers: Array<{ id: string; token: string }>;
+    };
     const [r1, r2] = riders;
     const cust = customers[0];
 
@@ -141,40 +137,49 @@ describe('Phase 4: Rider Location Store & Presence', () => {
     });
     expect(badLat.statusCode).toBe(400);
 
-    await redis.del(REDIS_KEYS.riderState(r1.id));
-    const t0 = Date.now();
+    // First ping after seeding skips jump check even 3 km away 1s later
+    const t0 = Date.now() + 1000;
+    const threeKmLat = r1.lat + 0.027; // ~3.0 km north
     const p1 = await app.inject({
       method: 'POST',
       url: `/api/riders/${r1.id}/location`,
       headers: { authorization: `Bearer ${r1.token}` },
-      payload: { lat: 12.9716, lng: 77.5946, ts: t0 },
+      payload: { lat: threeKmLat, lng: r1.lng, ts: t0 },
     });
     expect(p1.statusCode).toBe(200);
     expect(p1.json().status).toBe('accepted');
+
+    const foundAtNewSpot = await findNearestRiders({
+      lat: threeKmLat,
+      lng: r1.lng,
+      radiusKm: 0.2,
+      count: 10,
+    });
+    expect(foundAtNewSpot.some((r) => r.riderId === r1.id)).toBe(true);
 
     // Out-of-order ping (ts < t0) -> dropped as stale
     const stale = await app.inject({
       method: 'POST',
       url: `/api/riders/${r1.id}/location`,
       headers: { authorization: `Bearer ${r1.token}` },
-      payload: { lat: 12.972, lng: 77.595, ts: t0 - 1000 },
+      payload: { lat: threeKmLat + 0.001, lng: r1.lng, ts: t0 - 500 },
     });
     expect(stale.statusCode).toBe(200);
     expect(stale.json()).toEqual({ ok: true, status: 'stale', ignored: true });
 
-    // Impossible jump (~111 km in 5 seconds = ~80,000 km/h) -> ignored_jump
+    // Impossible jump (>5 km in 5s = >3,600 km/h) -> ignored_jump
     const jump = await app.inject({
       method: 'POST',
       url: `/api/riders/${r1.id}/location`,
       headers: { authorization: `Bearer ${r1.token}` },
-      payload: { lat: 13.9716, lng: 77.5946, ts: t0 + 5000 },
+      payload: { lat: threeKmLat + 0.1, lng: r1.lng, ts: t0 + 5000 },
     });
     expect(jump.statusCode).toBe(200);
     expect(jump.json()).toEqual({ ok: true, status: 'ignored_jump', ignored: true });
 
-    // Confirm Redis state still holds original coordinates
+    // Confirm Redis state still holds the accepted coordinates
     const stored = await redis.hgetall(REDIS_KEYS.riderState(r1.id));
-    expect(Number(stored.lat)).toBeCloseTo(12.9716, 4);
+    expect(Number(stored.lat)).toBeCloseTo(threeKmLat, 4);
   });
 
   it('marks silent riders offline after OFFLINE_AFTER_SECONDS and restores online on next ping', async () => {

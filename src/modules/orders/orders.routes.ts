@@ -49,7 +49,7 @@ const createOrderBodySchema = z
     }
   );
 
-const orderSchema = z.object({
+export const orderSchema = z.object({
   id: uuidSchema,
   customer_id: uuidSchema,
   restaurant_id: uuidSchema,
