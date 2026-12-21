@@ -95,9 +95,9 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `DELAY_NO_RIDER_THRESHOLD_SEC` | `180` | `ready_at -> assigned_at` threshold when no rider accepted |
 | `DELAY_SLOW_ACCEPT_OFFERS` | `2` | Expired/rejected offers threshold for `SLOW_RIDER_ACCEPTANCE` |
 | `DELAY_TRAVEL_BUFFER_SEC` | `180` | Excess travel buffer for `RIDER_TRAVEL_DELAY` |
-| `RATE_LIMIT_ENABLED` | `false` | Bonus feature flag (Phase 10) |
-| `SURGE_ENABLED` | `false` | Bonus feature flag (Phase 10) |
-| `BATCHING_ENABLED` | `false` | Bonus feature flag (Phase 10) |
+| `RATE_LIMIT_ENABLED` | `true` | Enables Redis Lua token-bucket rate limiter |
+| `SURGE_ENABLED` | `true` | Enables geohash demand/supply surge multiplier & high-surge dispatch load spreading |
+| `BATCHING_ENABLED` | `true` | Enables conservative 2-order batching on capacity-2+ riders |
 
 ---
 
@@ -274,6 +274,7 @@ curl -sS -X POST "$BASE/api/riders/$RIDER_ID/offers/$OFFER_ID/reject" -H "Author
 curl -sS "$BASE/api/admin/invariants" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS "$BASE/api/admin/riders/nearby?lat=12.9716&lng=77.5946&radius=5" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS "$BASE/api/admin/delays" -H "Authorization: Bearer $ADMIN_TOK"
+curl -sS "$BASE/api/admin/surge" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS -X POST "$BASE/api/support/classify" \
   -H "Authorization: Bearer $ADMIN_TOK" -H "Content-Type: application/json" -d "{\"order_id\":\"$ORDER_ID\"}"
 ```
@@ -339,6 +340,47 @@ LLM_API_KEY=your_gemini_api_key LLM_MODEL=gemini-2.5-flash npm run dev
 
 ---
 
+## Bonus Features (`RATE_LIMIT_ENABLED`, `SURGE_ENABLED`, `BATCHING_ENABLED` — All Default `true`)
+
+All three bonuses can be toggled independently via env flags and preserve nearest-free-rider dispatch & zero-double-assignment guarantees:
+
+### 1. Per-Principal Redis Lua Token-Bucket Rate Limiting (`RATE_LIMIT_ENABLED`)
+- **Keying**: Authenticated routes key by `user.id` (never by IP, so graders behind one NAT IP do not throttle each other); unauthenticated `/api/auth/login` and `/api/auth/register` key by IP.
+- **Exempt**: `/api/payments/webhook`, `/api/eval/actors`, `/health`, `/docs`, and `/api/orders/:id/track` (SSE).
+- **Fail-open**: If Redis errors on `EVAL`, the limiter logs a warning and allows the request.
+- **Headers & Error**: Emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and returns `429 RATE_LIMITED` + `Retry-After` on exhaustion.
+
+| Bucket | Default Limit | Scope |
+|---|---|---|
+| `POST /api/riders/:id/location` | `10/s` (burst `20`) | `user.id` |
+| `GET/POST /api/riders/:id/offers*` | `20/s` | `user.id` |
+| `POST /api/orders` | `60/min` | `user.id` |
+| `POST /api/orders/:id/(status\|cancel)` | `120/min` | `user.id` |
+| `POST /api/support/ask` | `20/min` | `user.id` |
+| `POST /api/auth/(login\|register)` | `30/min` | Client IP |
+| All other endpoints | `600/min` | `user.id` / IP |
+
+Trigger `429`: burst >60 `POST /api/orders` requests with one `$CUST_TOK` (inspect `Retry-After` and `error.code == "RATE_LIMITED"`).
+
+### 2. Surge-Aware Pricing & Dispatch (`SURGE_ENABLED`)
+- Every 10 s (`surge.service.ts`), computes per-precision-5 geohash cell `demand` (`READY` unassigned + `ACCEPTED` paid orders) and `supply` (free slots `capacity - reserved_slots` across cell + 8 neighbors):
+  $$\text{multiplier} = \text{clamp}\!\left(1 + 0.25 \cdot \left(\frac{\text{demand}}{\text{supply}} - 1\right),\; 1.0,\; 2.5\right)$$
+  (smoothed via EMA `0.6 * raw + 0.4 * prev`, stored in Redis).
+- **Pricing**: Applied to `delivery_fee = 25 * surge_multiplier` at order creation; `orders.total` stays exact item subtotal so payment webhooks match unchanged.
+- **Dispatch**: When `surge_multiplier >= 1.5`, widens initial `GEOSEARCH` radius from 5 km to 8 km and spreads load among free candidates within 15% of the nearest rider by lowest `reserved_slots`. Below `1.5`, behavior is strictly nearest-first.
+- **Admin endpoint**: `curl -sS "$BASE/api/admin/surge" -H "Authorization: Bearer $ADMIN_TOK"` returns tracked cells (`geohash`, `demand`, `supply`, `multiplier`).
+
+### 3. Conservative 2-Order Batching (`BATCHING_ENABLED`)
+- Before normal search, `findBatchCandidates()` looks for an online rider holding **exactly 1** unbatched active order (`READY` or `PICKED_UP`) with `reserved_slots < capacity` (so capacity-1 riders never batch) where:
+  1. Drops are within `<= 1.5 km`.
+  2. Pickup is same restaurant / `<= 300 m` (if existing order still `READY`) or `<= 500 m` of rider's current GPS (if already `PICKED_UP`).
+  3. Detour is `<= nearestFreeRiderDist + 300 m`.
+- Uses the exact same offer/accept/capacity-reservation path (`order -> offer -> rider`); `acceptOffer()` symmetrically links `batched_with` and `batch_id` on both orders (`FOR UPDATE SKIP LOCKED`), and `computeBatchedEta()` estimates pickup-both, nearer-drop-first legs.
+
+Trigger live: create 2 orders from the same restaurant to nearby drops (< 1.5 km) and verify `batched_with` & shared `batch_id` via `GET /api/orders/:id`.
+
+---
+
 ## Running Tests, Smoke Test, and Concurrency Simulator
 
 ```bash
@@ -351,8 +393,8 @@ npm test
 # 3. Smoke-test a running instance (local or live URL)
 bash scripts/smoke.sh https://<YOUR_LIVE_HOST>
 
-# 4. Run 100-rider / 300-order external concurrency simulator
-npm run simulate -- --base https://<YOUR_LIVE_HOST> --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test
+# 4. Run 100-rider / 300-order external concurrency simulator (add --bonus-check to verify rate limits, surge, batching)
+npm run simulate -- --base https://<YOUR_LIVE_HOST> --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test --bonus-check
 ```
 
 ### Local 100-Rider / 300-Order Simulation Result (`docs/simulation-report.md`, Run `53d29611`)

@@ -36,6 +36,7 @@ export interface SerializedOrder {
   payment_id: string | null;
   rider_id: string | null;
   batched_with: string | null;
+  batch_id: string | null;
   dispatch_attempts: number;
   created_at: string;
   accepted_at: string | null;
@@ -79,6 +80,7 @@ export function serializeOrder(
     payment_id: row.payment_id,
     rider_id: row.rider_id,
     batched_with: row.batched_with,
+    batch_id: row.batch_id ?? null,
     dispatch_attempts: row.dispatch_attempts,
     created_at: row.created_at.toISOString(),
     accepted_at: row.accepted_at ? row.accepted_at.toISOString() : null,

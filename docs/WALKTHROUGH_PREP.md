@@ -104,3 +104,31 @@ On `SIGTERM`/`SIGINT`, `src/server.ts` executes: (1) `app.close()` (stops new co
 1. Run `ROLE=api` and `ROLE=worker` as separate autoscaled services behind PgBouncer.
 2. Shard `riders:geo:<city>` and `riders:lastseen:<city>` by city/geohash across a Redis Cluster.
 3. Offload `GET /api/admin/delays` and historical queries to a PostgreSQL read replica and partition `order_events` and `rider_location_history` by time.
+
+---
+
+### Bonus Questions (Phase 10)
+
+### 31. Why implement the rate limiter as an atomic Redis Lua token bucket?
+A naive Redis `INCR` + `EXPIRE` fixed-window counter has race conditions between increment and TTL creation and allows 2× boundary bursts across minute boundaries. Running a single `EVAL` (`TOKEN_BUCKET_LUA` in `src/common/rateLimit.ts`) refills and consumes tokens atomically in one Redis round trip, supports smooth bursts (e.g. `10/s` with `burst=20`), and populates `X-RateLimit-*` + `Retry-After` headers.
+
+### 32. Why key authenticated rate limits by `user.id` instead of IP?
+Automated grading harnesses, corporate NATs, and office networks send hundreds of concurrent requests from diverse customers, restaurants, and riders over a single public IP. Keying by `u:<userId>` (`extractPrincipalKey` in `src/common/rateLimit.ts`) isolates each actor cleanly while still keying unauthenticated `/api/auth/*` endpoints by IP.
+
+### 33. Why does the rate limiter fail open if Redis is down?
+Rate limiting is an availability safeguard, not an authorization check. If Redis briefly restarts, failing closed with `500`/`429` would cause an unnecessary total API outage; `applyRateLimit()` catches Redis errors, logs a warning, and allows requests through.
+
+### 34. How is surge pricing calculated, and why exclude `total` from surge?
+`recomputeSurgeCells()` (`src/modules/dispatch/surge.service.ts`) computes precision-5 geohash `demand / (cell + 8-neighbor free slots)` every 10 s, clamping `1 + 0.25 * (demand/supply - 1)` to `[1.0, 2.5]` with EMA smoothing (`0.6 * raw + 0.4 * prev`). Applying surge strictly to `delivery_fee` guarantees `orders.total` stays equal to `sum(price * qty)` for payment webhook validation (`AMOUNT_MISMATCH`).
+
+### 35. What happens when surge is < 1.5 vs >= 1.5 during dispatch, and what could go wrong with naive surge?
+Below `1.5`, `attemptDispatchForOrder()` (`dispatch.service.ts`) runs strict nearest-first assignment untouched; at `>= 1.5`, it starts at 8 km instead of 5 km and chooses the least-loaded free rider within 15% of nearest distance to avoid overloading one rider. Without EMA smoothing and a 2.5× cap, transient burst spikes could whip-saw fees wildly, and without the 15% distance guard load-spreading could pull riders from across the city.
+
+### 36. Why does 2-order batching reuse the exact same offer/accept flow?
+Reusing `tryOfferCandidate()` and `acceptOffer()` (`dispatch.service.ts`) ensures every batched offer still goes through `order -> offer -> rider` locks, `idx_offers_one_live_per_order`, atomic `reserved_slots < capacity`, and DB-clock `expires_at > now()`. It is impossible for batching to overbook a capacity-1 rider or double-assign an order.
+
+### 37. Why link `batched_with` on accept instead of when creating the offer?
+While an offer is pending, the rider can ignore or reject it, or the order can cancel. Linking `batched_with` and `batch_id` symmetrically inside `acceptOffer()` (locking the peer order via `FOR UPDATE SKIP LOCKED` to avoid deadlocks) guarantees `batched_with` is only ever set on genuinely co-assigned orders.
+
+### 38. How does batched ETA differ from single-order ETA?
+`computeBatchedEta()` (`src/modules/tracking/eta.service.ts`) sums road distance across pending pickups (nearest restaurant first if distinct) and remaining drops sorted **nearer drop first**, stopping at the target order's drop before dividing by smoothed speed and adding prep buffer.

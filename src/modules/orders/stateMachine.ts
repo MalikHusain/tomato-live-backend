@@ -60,6 +60,7 @@ export interface OrderRow {
   payment_id: string | null;
   rider_id: string | null;
   batched_with: string | null;
+  batch_id: string | null;
   dispatch_attempts: number;
   created_at: Date;
   accepted_at: Date | null;

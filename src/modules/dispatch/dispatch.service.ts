@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Queue, Worker } from 'bullmq';
 import { AppError } from '../../common/errors';
 import { publishOrderEvent } from '../../common/events';
@@ -13,6 +14,7 @@ import {
   addRiderActiveOrder,
   registerRiderPresenceHooks,
 } from '../riders/riders.service';
+import { findBatchCandidates } from './batching.service';
 import { startSurgeWorker, stopSurgeWorker } from './surge.service';
 
 const DISPATCH_QUEUE_NAME = 'tomato-dispatch';
@@ -116,12 +118,15 @@ export async function attemptDispatchForOrder(
     rider_id: string | null;
     restaurant_id: string;
     surge_multiplier: number;
+    delivery_lat: number;
+    delivery_lng: number;
     rest_lat: number;
     rest_lng: number;
     dispatch_exclude_after: Date | null;
     excluded_riders: string[] | null;
   }>(
-    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, o.surge_multiplier, o.dispatch_exclude_after,
+    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, o.surge_multiplier,
+            o.delivery_lat, o.delivery_lng, o.dispatch_exclude_after,
             u.lat AS rest_lat, u.lng AS rest_lng,
             ARRAY(
               SELECT DISTINCT f.rider_id
@@ -239,6 +244,63 @@ export async function attemptDispatchForOrder(
     return { status: 'try_next' as const };
   };
 
+  const publishCreatedOffer = async (offer: OfferRow) => {
+    const ttlMs = Math.max(200, offer.expires_at.getTime() - Date.now());
+    await Promise.all([
+      enqueueOfferExpiry(offer.id, orderId, ttlMs).catch((err) =>
+        logger.warn(
+          { err, offerId: offer.id },
+          'Failed to schedule BullMQ expiry job; sweeper will handle'
+        )
+      ),
+      publishOrderEvent({
+        type: 'offer',
+        order_id: orderId,
+        at: new Date().toISOString(),
+        data: {
+          offer_id: offer.id,
+          rider_id: offer.rider_id,
+          expires_at: offer.expires_at.toISOString(),
+        },
+      }),
+      redis
+        .publish(
+          `rider:events:${offer.rider_id}`,
+          JSON.stringify({
+            type: 'offer',
+            offer_id: offer.id,
+            order_id: orderId,
+            expires_at: offer.expires_at.toISOString(),
+          })
+        )
+        .catch(() => {}),
+    ]);
+  };
+
+  // Bonus 3: Prefer conservative 2-order batch candidate before regular nearest search
+  if (config.BATCHING_ENABLED) {
+    const batchCandidates = await findBatchCandidates({
+      orderId,
+      restaurantId: ord.restaurant_id,
+      restLat: ord.rest_lat,
+      restLng: ord.rest_lng,
+      deliveryLat: ord.delivery_lat,
+      deliveryLng: ord.delivery_lng,
+      excludeIds: triedIds,
+    });
+    for (const bc of batchCandidates) {
+      triedIds.add(bc.riderId);
+      const result = await tryOfferCandidate({ riderId: bc.riderId, distanceKm: bc.distanceKm });
+      if (result.status === 'abort') {
+        return 'already_has_live_offer';
+      }
+      if (result.status === 'offered') {
+        await publishCreatedOffer(result.offer);
+        return 'offered';
+      }
+    }
+  }
+
   for (const radiusKm of radiusTiers) {
     // Query COUNT 50 first; if all 50 are at capacity, expand to COUNT 200 before next radius
     for (const fetchCount of [50, 200]) {
@@ -287,38 +349,7 @@ export async function attemptDispatchForOrder(
             return 'already_has_live_offer';
           }
           if (result.status === 'offered') {
-            const { offer } = result;
-            const ttlMs = Math.max(200, offer.expires_at.getTime() - Date.now());
-            await Promise.all([
-              enqueueOfferExpiry(offer.id, orderId, ttlMs).catch((err) =>
-                logger.warn(
-                  { err, offerId: offer.id },
-                  'Failed to schedule BullMQ expiry job; sweeper will handle'
-                )
-              ),
-              publishOrderEvent({
-                type: 'offer',
-                order_id: orderId,
-                at: new Date().toISOString(),
-                data: {
-                  offer_id: offer.id,
-                  rider_id: offer.rider_id,
-                  expires_at: offer.expires_at.toISOString(),
-                },
-              }),
-              redis
-                .publish(
-                  `rider:events:${offer.rider_id}`,
-                  JSON.stringify({
-                    type: 'offer',
-                    offer_id: offer.id,
-                    order_id: orderId,
-                    expires_at: offer.expires_at.toISOString(),
-                  })
-                )
-                .catch(() => {}),
-            ]);
-
+            await publishCreatedOffer(result.offer);
             return 'offered';
           }
         }
@@ -713,7 +744,39 @@ export async function acceptOffer(
       );
     }
 
-    const updatedOrder = assignRes.rows[0];
+    let updatedOrder = assignRes.rows[0];
+
+    // If BATCHING_ENABLED and rider already holds another unbatched live order, link both symmetrically.
+    // Locking `riders FOR UPDATE` serializes concurrent accepts on the same rider (order -> offer -> rider),
+    // so the second accept always sees the first committed order cleanly, while SKIP LOCKED prevents deadlocks.
+    if (config.BATCHING_ENABLED) {
+      await client.query(`SELECT user_id FROM riders WHERE user_id = $1 FOR UPDATE`, [riderId]);
+      const peerRes = await client.query<{ id: string; batch_id: string | null }>(
+        `SELECT id, batch_id
+         FROM orders
+         WHERE rider_id = $1
+           AND id <> $2
+           AND status IN ('READY', 'PICKED_UP')
+           AND batched_with IS NULL
+         ORDER BY assigned_at ASC NULLS LAST
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        [riderId, updatedOrder.id]
+      );
+      const peer = peerRes.rows[0];
+      if (peer) {
+        const batchId = peer.batch_id ?? crypto.randomUUID();
+        const batchUpdate = await client.query<OrderRow>(
+          `UPDATE orders SET batched_with = $1, batch_id = $2 WHERE id = $3 RETURNING *`,
+          [peer.id, batchId, updatedOrder.id]
+        );
+        updatedOrder = batchUpdate.rows[0];
+        await client.query(
+          `UPDATE orders SET batched_with = $1, batch_id = $2 WHERE id = $3`,
+          [updatedOrder.id, batchId, peer.id]
+        );
+      }
+    }
 
     await client.query(
       `UPDATE offers SET status = 'accepted', responded_at = now() WHERE id = $1`,

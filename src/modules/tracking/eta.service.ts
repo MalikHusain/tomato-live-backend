@@ -1,4 +1,5 @@
 import { haversineKm } from '../../common/geoMath';
+import { config } from '../../config';
 import { pool } from '../../db/pool';
 import { redis } from '../../db/redis';
 import { REDIS_KEYS } from '../auth/auth.service';
@@ -178,6 +179,137 @@ export function computeEta(input: EtaInput): EtaResult {
   };
 }
 
+export interface BatchedEtaInput {
+  target: {
+    status: OrderStatus;
+    restaurantId: string;
+    restaurantLat: number;
+    restaurantLng: number;
+    deliveryLat: number;
+    deliveryLng: number;
+    acceptedAtMs?: number | null;
+  };
+  peer: {
+    status: OrderStatus;
+    restaurantId: string;
+    restaurantLat: number;
+    restaurantLng: number;
+    deliveryLat: number;
+    deliveryLng: number;
+  };
+  riderLat: number | null;
+  riderLng: number | null;
+  speedKmh?: number | null;
+  prevEtaSeconds?: number | null;
+  nowMs?: number;
+}
+
+/**
+ * Simple multi-stop ETA for a 2-order batch:
+ * 1. Visit any unpicked restaurant(s) (same restaurant once; otherwise nearest pickup first).
+ * 2. Visit active customer drop(s) nearer-first from the last stop.
+ * Accumulates legs up to the target order's drop, applies prep buffer & EMA smoothing.
+ */
+export function computeBatchedEta(input: BatchedEtaInput): EtaResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const { target, peer } = input;
+
+  if (target.status === 'DELIVERED' || target.status === 'CANCELLED' || input.riderLat === null || input.riderLng === null) {
+    return computeEta({
+      status: target.status,
+      restaurantLat: target.restaurantLat,
+      restaurantLng: target.restaurantLng,
+      deliveryLat: target.deliveryLat,
+      deliveryLng: target.deliveryLng,
+      riderLat: input.riderLat,
+      riderLng: input.riderLng,
+      speedKmh: input.speedKmh,
+      prevEtaSeconds: input.prevEtaSeconds,
+      acceptedAtMs: target.acceptedAtMs,
+      nowMs,
+    });
+  }
+
+  let curLat = input.riderLat;
+  let curLng = input.riderLng;
+  let routeKm = 0;
+
+  const targetNeedsPickup = target.status === 'PLACED' || target.status === 'ACCEPTED' || target.status === 'READY';
+  const peerNeedsPickup = peer.status === 'PLACED' || peer.status === 'ACCEPTED' || peer.status === 'READY';
+  const peerNeedsDrop = peer.status !== 'DELIVERED' && peer.status !== 'CANCELLED';
+
+  const pickups: Array<{ lat: number; lng: number }> = [];
+  if (targetNeedsPickup) pickups.push({ lat: target.restaurantLat, lng: target.restaurantLng });
+  if (peerNeedsPickup) {
+    const sameSpot =
+      targetNeedsPickup &&
+      (target.restaurantId === peer.restaurantId ||
+        haversineKm(target.restaurantLat, target.restaurantLng, peer.restaurantLat, peer.restaurantLng) <= 0.05);
+    if (!sameSpot) {
+      pickups.push({ lat: peer.restaurantLat, lng: peer.restaurantLng });
+    }
+  }
+
+  // Visit nearer pending restaurant pickup first
+  if (pickups.length === 2) {
+    const d0 = haversineKm(curLat, curLng, pickups[0].lat, pickups[0].lng);
+    const d1 = haversineKm(curLat, curLng, pickups[1].lat, pickups[1].lng);
+    if (d1 < d0) pickups.reverse();
+  }
+
+  for (const p of pickups) {
+    routeKm += roadDistanceKm(curLat, curLng, p.lat, p.lng);
+    curLat = p.lat;
+    curLng = p.lng;
+  }
+
+  // Visit nearer drop first after pickup(s)
+  const targetDrop = { lat: target.deliveryLat, lng: target.deliveryLng, isTarget: true };
+  const drops: Array<{ lat: number; lng: number; isTarget: boolean }> = [targetDrop];
+  if (peerNeedsDrop) {
+    drops.push({ lat: peer.deliveryLat, lng: peer.deliveryLng, isTarget: false });
+  }
+
+  if (drops.length === 2) {
+    const dTarget = haversineKm(curLat, curLng, drops[0].lat, drops[0].lng);
+    const dPeer = haversineKm(curLat, curLng, drops[1].lat, drops[1].lng);
+    if (dPeer < dTarget) drops.reverse();
+  }
+
+  for (const d of drops) {
+    routeKm += roadDistanceKm(curLat, curLng, d.lat, d.lng);
+    curLat = d.lat;
+    curLng = d.lng;
+    if (d.isTarget) break;
+  }
+
+  let prepBufferSec = 0;
+  if (target.status === 'ACCEPTED') {
+    const elapsedSec = target.acceptedAtMs ? Math.max(0, (nowMs - target.acceptedAtMs) / 1000) : 0;
+    prepBufferSec = Math.max(0, ACCEPTED_PREP_BUFFER_SEC - elapsedSec);
+  }
+
+  const speed = clampSpeedKmh(input.speedKmh);
+  let rawEtaSec = travelSeconds(routeKm, speed) + prepBufferSec;
+  const targetOnlyStraightM = haversineKm(input.riderLat, input.riderLng, target.deliveryLat, target.deliveryLng) * 1000;
+  const within100m = target.status === 'PICKED_UP' && drops[0]?.isTarget && targetOnlyStraightM <= 100;
+  if (within100m) rawEtaSec = Math.min(60, rawEtaSec);
+
+  const smoothed =
+    input.prevEtaSeconds !== undefined && input.prevEtaSeconds !== null && Number.isFinite(input.prevEtaSeconds)
+      ? 0.5 * rawEtaSec + 0.5 * input.prevEtaSeconds
+      : rawEtaSec;
+
+  let etaSeconds = Math.max(0, Math.round(smoothed));
+  if (within100m) etaSeconds = Math.min(60, etaSeconds);
+
+  return {
+    eta_seconds: etaSeconds,
+    eta_at: new Date(nowMs + etaSeconds * 1000).toISOString(),
+    eta_state: targetNeedsPickup ? 'en_route_to_restaurant' : 'en_route_to_customer',
+  };
+}
+
 export function orderEtaRedisKey(orderId: string): string {
   return `order:${orderId}:eta`;
 }
@@ -224,18 +356,60 @@ export async function recomputeAndStoreOrderEta(
   }
 
   const smoothedSpeed = updateSmoothedSpeedKmh(prevSpeedKmh, rawSpeed);
-  const computed = computeEta({
-    status: ord.status,
-    restaurantLat: ord.rest_lat,
-    restaurantLng: ord.rest_lng,
-    deliveryLat: ord.delivery_lat,
-    deliveryLng: ord.delivery_lng,
-    riderLat,
-    riderLng,
-    speedKmh: smoothedSpeed,
-    prevEtaSeconds,
-    acceptedAtMs: ord.accepted_at ? ord.accepted_at.getTime() : null,
-  });
+
+  let computed: EtaResult | null = null;
+  if (config.BATCHING_ENABLED && ord.batched_with) {
+    const peerRes = await pool.query<
+      OrderRow & { rest_lat: number; rest_lng: number }
+    >(
+      `SELECT o.*, u.lat AS rest_lat, u.lng AS rest_lng
+       FROM orders o
+       JOIN users u ON u.id = o.restaurant_id
+       WHERE o.id = $1`,
+      [ord.batched_with]
+    );
+    const peer = peerRes.rows[0];
+    if (peer) {
+      computed = computeBatchedEta({
+        target: {
+          status: ord.status,
+          restaurantId: ord.restaurant_id,
+          restaurantLat: ord.rest_lat,
+          restaurantLng: ord.rest_lng,
+          deliveryLat: ord.delivery_lat,
+          deliveryLng: ord.delivery_lng,
+          acceptedAtMs: ord.accepted_at ? ord.accepted_at.getTime() : null,
+        },
+        peer: {
+          status: peer.status,
+          restaurantId: peer.restaurant_id,
+          restaurantLat: peer.rest_lat,
+          restaurantLng: peer.rest_lng,
+          deliveryLat: peer.delivery_lat,
+          deliveryLng: peer.delivery_lng,
+        },
+        riderLat,
+        riderLng,
+        speedKmh: smoothedSpeed,
+        prevEtaSeconds,
+      });
+    }
+  }
+
+  if (!computed) {
+    computed = computeEta({
+      status: ord.status,
+      restaurantLat: ord.rest_lat,
+      restaurantLng: ord.rest_lng,
+      deliveryLat: ord.delivery_lat,
+      deliveryLng: ord.delivery_lng,
+      riderLat,
+      riderLng,
+      speedKmh: smoothedSpeed,
+      prevEtaSeconds,
+      acceptedAtMs: ord.accepted_at ? ord.accepted_at.getTime() : null,
+    });
+  }
 
   await redis.hset(etaKey, {
     eta_seconds: String(computed.eta_seconds),

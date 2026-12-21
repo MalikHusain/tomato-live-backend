@@ -10,6 +10,7 @@ interface CliArgs {
   adminToken?: string;
   webhookSecret: string;
   reportOut?: string;
+  bonusCheck: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -36,6 +37,7 @@ function parseArgs(argv: string[]): CliArgs {
     adminToken: args['admin-token'],
     webhookSecret: args['webhook-secret'] ?? process.env.WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test',
     reportOut: args['report-out'],
+    bonusCheck: args['bonus-check'] === 'true',
   };
 }
 
@@ -257,6 +259,9 @@ async function main(): Promise<void> {
   let lateAcceptAttempted = 0;
   let lateAcceptRejected409 = 0;
   let lateAcceptUnexpectedSuccess = 0;
+  let unexpected429s = 0;
+  let maxSurgeSeen = 1.0;
+  let surgedOrdersCount = 0;
   const ignoredOfferKeys = new Set<string>();
   const ignoredOrderIds = new Set<string>();
   const handledOfferKeys = new Set<string>();
@@ -464,21 +469,28 @@ async function main(): Promise<void> {
           },
         };
 
-        const createRes = await httpJson<{ id: string; total: number }>(
-          `${opts.base}/api/orders`,
-          {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              authorization: `Bearer ${cust.token}`,
-              'idempotency-key': idempKey,
-            },
-            body: JSON.stringify(orderBody),
-          }
-        );
+        const createRes = await httpJson<{
+          id: string;
+          total: number;
+          surge_multiplier?: number;
+          delivery_fee?: number;
+        }>(`${opts.base}/api/orders`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${cust.token}`,
+            'idempotency-key': idempKey,
+          },
+          body: JSON.stringify(orderBody),
+        });
 
+        if (createRes.status === 429) unexpected429s++;
         if (createRes.status !== 201 || !createRes.body.id) {
           throw new Error(`Order create failed at #${i}: HTTP ${createRes.status}`);
+        }
+        if (typeof createRes.body.surge_multiplier === 'number') {
+          maxSurgeSeen = Math.max(maxSurgeSeen, createRes.body.surge_multiplier);
+          if (createRes.body.surge_multiplier > 1.0) surgedOrdersCount++;
         }
 
         const orderId = createRes.body.id;
@@ -634,6 +646,7 @@ async function main(): Promise<void> {
   const readyToAssignedLatenciesMs: number[] = [];
   const firstTryLatenciesMs: number[] = [];
   let deliveredCount = 0;
+  let batchedOrdersCount = 0;
   const stragglers: Array<{ id: string; status: string }> = [];
 
   for (let i = 0; i < allOrders.length; i += 25) {
@@ -644,6 +657,8 @@ async function main(): Promise<void> {
           id: string;
           status: string;
           rider_id: string | null;
+          batched_with: string | null;
+          surge_multiplier?: number;
           ready_at: string | null;
           assigned_at: string | null;
         }>(`${opts.base}/api/orders/${ord.id}`, {
@@ -651,6 +666,9 @@ async function main(): Promise<void> {
         });
         if (res.status === 200) {
           ord.status = res.body.status;
+          if (res.body.batched_with) {
+            batchedOrdersCount++;
+          }
           if (res.body.rider_id) {
             recordRiderObservation(ord.id, res.body.rider_id);
           }
@@ -688,6 +706,7 @@ async function main(): Promise<void> {
 
   let adminInvariants: Record<string, unknown> | null = null;
   let adminViolations = 0;
+  let adminSurgeCells = 0;
   if (opts.adminToken) {
     const invRes = await httpJson<Record<string, unknown> & { total_violations?: number }>(
       `${opts.base}/api/admin/invariants`,
@@ -696,6 +715,160 @@ async function main(): Promise<void> {
     if (invRes.status === 200) {
       adminInvariants = invRes.body;
       adminViolations = Number(invRes.body.total_violations ?? 0);
+    }
+    const surgeRes = await httpJson<{ cells?: unknown[] }>(
+      `${opts.base}/api/admin/surge`,
+      { headers: { authorization: `Bearer ${opts.adminToken}` } }
+    );
+    if (surgeRes.status === 200 && Array.isArray(surgeRes.body.cells)) {
+      adminSurgeCells = surgeRes.body.cells.length;
+    }
+  }
+
+  let bonusRateLimitCheckOk = true;
+  let bonusRateLimitHeadersSeen = false;
+  let bonusRateLimit429Seen = false;
+  let bonusSurgeCheckOk = true;
+  let bonusSurgeMultiplierSeen = maxSurgeSeen;
+  if (opts.bonusCheck) {
+    // 1. Throwaway customer rate-limit probe (without affecting main simulation actors)
+    const throwaway = await httpJson<{
+      restaurants: SeededActor[];
+      customers: SeededActor[];
+    }>(`${opts.base}/api/eval/actors`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ riders: 0, restaurants: 1, customers: 1 }),
+    });
+    if (throwaway.status === 200 && throwaway.body.customers?.[0] && throwaway.body.restaurants?.[0]) {
+      const bcust = throwaway.body.customers[0];
+      const brest = throwaway.body.restaurants[0];
+      // Default orders_create bucket is 60/min; burst orders to verify headers + 429 RATE_LIMITED
+      for (let b = 0; b < 68; b++) {
+        const bRes = await httpJson<{ error?: { code?: string } }>(`${opts.base}/api/orders`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${bcust.token}`,
+            'idempotency-key': `bonus-rl-${runId}-${b}`,
+          },
+          body: JSON.stringify({
+            restaurant_id: brest.id,
+            items: [{ name: 'RL Probe', price: 100, quantity: 1 }],
+          }),
+        });
+        if (bRes.headers.get('x-ratelimit-limit') && bRes.headers.get('x-ratelimit-remaining') !== null) {
+          bonusRateLimitHeadersSeen = true;
+        }
+        if (bRes.status === 429 && bRes.body.error?.code === 'RATE_LIMITED' && bRes.headers.get('retry-after')) {
+          bonusRateLimit429Seen = true;
+          break;
+        }
+      }
+      bonusRateLimitCheckOk = bonusRateLimitHeadersSeen && bonusRateLimit429Seen;
+    } else {
+      bonusRateLimitCheckOk = false;
+    }
+
+    // 2. Surge-under-load probe (external HTTP): if main balanced run had supply > demand,
+    // verify an isolated high-demand cell produces surge_multiplier > 1.0 and scaled delivery_fee
+    if (maxSurgeSeen > 1.0) {
+      bonusSurgeCheckOk = true;
+    } else {
+      const surgeActors = await httpJson<{
+        restaurants: SeededActor[];
+        customers: SeededActor[];
+      }>(`${opts.base}/api/eval/actors`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          riders: 0,
+          restaurants: 1,
+          customers: 1,
+          near: { lat: 11.0168, lng: 76.9558 },
+        }),
+      });
+      if (surgeActors.status === 200 && surgeActors.body.customers?.[0] && surgeActors.body.restaurants?.[0]) {
+        const sCust = surgeActors.body.customers[0];
+        const sRest = surgeActors.body.restaurants[0];
+        const createdIds: string[] = [];
+        for (let k = 0; k < 4; k++) {
+          const cRes = await httpJson<{ id: string; total: number }>(`${opts.base}/api/orders`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${sCust.token}`,
+              'idempotency-key': `bonus-surge-seed-${runId}-${k}`,
+            },
+            body: JSON.stringify({
+              restaurant_id: sRest.id,
+              items: [{ name: 'Surge Seed', price: 200, quantity: 1 }],
+            }),
+          });
+          if (cRes.status === 201 && cRes.body.id) {
+            createdIds.push(cRes.body.id);
+            const rawWh = JSON.stringify({
+              id: `evt_bonus_surge_${runId}_${k}`,
+              type: 'payment.succeeded',
+              data: { order_id: cRes.body.id, amount: cRes.body.total },
+            });
+            await httpJson(`${opts.base}/api/payments/webhook`, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'x-signature': signWebhook(rawWh, opts.webhookSecret),
+              },
+              body: rawWh,
+            });
+            await httpJson(`${opts.base}/api/orders/${cRes.body.id}/status`, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                authorization: `Bearer ${sRest.token}`,
+              },
+              body: JSON.stringify({ status: 'ACCEPTED' }),
+            });
+          }
+        }
+        // Wait for the 10s surge-worker tick to compute demand>supply for the isolated cell
+        await sleep(11_000);
+        const sCheck = await httpJson<{
+          id: string;
+          total: number;
+          delivery_fee: number;
+          surge_multiplier: number;
+        }>(`${opts.base}/api/orders`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${sCust.token}`,
+            'idempotency-key': `bonus-surge-check-${runId}`,
+          },
+          body: JSON.stringify({
+            restaurant_id: sRest.id,
+            items: [{ name: 'Surge Probe', price: 200, quantity: 1 }],
+          }),
+        });
+        if (sCheck.status === 201) {
+          createdIds.push(sCheck.body.id);
+          bonusSurgeMultiplierSeen = Number(sCheck.body.surge_multiplier ?? 1.0);
+          bonusSurgeCheckOk =
+            sCheck.body.surge_multiplier > 1.0 &&
+            sCheck.body.delivery_fee > 25 &&
+            sCheck.body.total === 200;
+        } else {
+          bonusSurgeCheckOk = false;
+        }
+        // Cleanly cancel throwaway orders so system invariants remain zero
+        for (const oid of createdIds) {
+          await httpJson(`${opts.base}/api/orders/${oid}/cancel`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${sCust.token}` },
+          });
+        }
+      } else {
+        bonusSurgeCheckOk = false;
+      }
     }
   }
 
@@ -706,16 +879,18 @@ async function main(): Promise<void> {
     forgedWebhooksRejected === forgedWebhooksSent &&
     replayedWebhooksDeduped === replayedWebhooksSent &&
     lateAcceptUnexpectedSuccess === 0 &&
+    unexpected429s === 0 &&
     stragglers.length === 0 &&
     sseNonNegative &&
-    adminViolations === 0;
+    adminViolations === 0 &&
+    (!opts.bonusCheck || (bonusRateLimitCheckOk && bonusSurgeCheckOk && batchedOrdersCount > 0));
 
   const reportLines = [
     `# Tomato Live Simulator Report`,
     ``,
     `- **Run ID**: \`${runId}\``,
     `- **Target**: \`${opts.base}\``,
-    `- **Config**: ${opts.riders} riders (capacity 2), ${opts.orders} orders, ${opts.minutes} min target window`,
+    `- **Config**: ${opts.riders} riders (capacity 2), ${opts.orders} orders, ${opts.minutes} min target window (bonusCheck=${opts.bonusCheck})`,
     `- **Elapsed**: ${elapsedSec.toFixed(1)} s`,
     `- **Result**: **${passed ? 'PASS' : 'FAIL'}**`,
     ``,
@@ -731,12 +906,24 @@ async function main(): Promise<void> {
     `| Late accept attempts (rejected 409 / total) | ${lateAcceptRejected409} / ${lateAcceptAttempted} (unexpected 200: ${lateAcceptUnexpectedSuccess}) |`,
     `| Double assignments observed | ${doubleAssignments.length} |`,
     `| Capacity breaches observed | ${capacityBreaches.length} |`,
+    `| Unexpected 429s during main run | ${unexpected429s} |`,
     `| Idempotency duplicate checks passed | ${idempotencyChecks - idempotencyFailures} / ${idempotencyChecks} |`,
     `| Forged webhooks rejected (401) | ${forgedWebhooksRejected} / ${forgedWebhooksSent} |`,
     `| Replayed webhooks deduped | ${replayedWebhooksDeduped} / ${replayedWebhooksSent} |`,
     `| SSE sampled streams with live events | ${sseWithEvents.length} / ${sseResults.length} (non-negative ETA: ${sseNonNegative}) |`,
+    `| Batched orders (batched_with set) | ${batchedOrdersCount} / ${opts.orders} |`,
+    `| Surged orders (>1.0x) / max multiplier | ${surgedOrdersCount} / ${maxSurgeSeen.toFixed(2)}x |`,
+    ...(opts.bonusCheck
+      ? [
+          `| Bonus rate-limit probe (headers + 429 burst) | ${bonusRateLimitCheckOk ? 'PASS' : 'FAIL'} (headers=${bonusRateLimitHeadersSeen}, 429=${bonusRateLimit429Seen}) |`,
+          `| Bonus surge probe (>1.0x under demand) | ${bonusSurgeCheckOk ? 'PASS' : 'FAIL'} (multiplier=${bonusSurgeMultiplierSeen.toFixed(2)}x) |`,
+        ]
+      : []),
     ...(adminInvariants
-      ? [`| Admin /api/admin/invariants violations | ${adminViolations} |`]
+      ? [
+          `| Admin /api/admin/invariants violations | ${adminViolations} |`,
+          `| Admin /api/admin/surge tracked cells | ${adminSurgeCells} |`,
+        ]
       : []),
   ];
 

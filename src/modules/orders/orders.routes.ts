@@ -70,6 +70,7 @@ export const orderSchema = z.object({
   payment_id: z.string().nullable(),
   rider_id: uuidSchema.nullable(),
   batched_with: uuidSchema.nullable(),
+  batch_id: uuidSchema.nullable().optional(),
   dispatch_attempts: z.number().int(),
   created_at: z.string(),
   accepted_at: z.string().nullable(),
