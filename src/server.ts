@@ -4,6 +4,10 @@ import { config } from './config';
 import { runMigrations } from './db/migrate';
 import { closePool } from './db/pool';
 import { redis } from './db/redis';
+import {
+  startRiderPresenceWorkers,
+  stopRiderPresenceWorkers,
+} from './modules/riders/riders.service';
 
 async function main(): Promise<void> {
   await runMigrations();
@@ -18,13 +22,14 @@ async function main(): Promise<void> {
   }
 
   if (config.ROLE === 'all' || config.ROLE === 'worker') {
-    // Background workers will be started here in Phases 4-7
+    startRiderPresenceWorkers();
     logger.info({ role: config.ROLE }, 'Worker runtime initialized');
   }
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Shutting down gracefully');
     try {
+      await stopRiderPresenceWorkers();
       if (app) await app.close();
       await redis.quit();
       await closePool();

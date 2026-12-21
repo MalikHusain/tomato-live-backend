@@ -16,6 +16,7 @@ import { redis } from './db/redis';
 import { authRoutes } from './modules/auth/auth.routes';
 import { ordersRoutes } from './modules/orders/orders.routes';
 import { paymentsRoutes } from './modules/payments/payments.routes';
+import { ridersRoutes } from './modules/riders/riders.routes';
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -119,6 +120,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(authRoutes);
   await app.register(ordersRoutes);
   await app.register(paymentsRoutes);
+  await app.register(ridersRoutes);
 
   return app;
 }

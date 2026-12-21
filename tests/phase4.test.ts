@@ -1,0 +1,324 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { buildApp } from '../src/app';
+import { signToken } from '../src/common/auth';
+import { config } from '../src/config';
+import { runMigrations } from '../src/db/migrate';
+import { closePool, pool } from '../src/db/pool';
+import { redis } from '../src/db/redis';
+import { REDIS_KEYS } from '../src/modules/auth/auth.service';
+import { findNearestRiders } from '../src/modules/riders/geo';
+import {
+  addRiderActiveOrder,
+  flushLocationHistoryBatch,
+  ingestRiderLocation,
+  registerRiderPresenceHooks,
+  removeRiderActiveOrder,
+  sweepOfflineRiders,
+} from '../src/modules/riders/riders.service';
+
+describe('Phase 4: Rider Location Store & Presence', () => {
+  let app: FastifyInstance;
+  let adminToken: string;
+
+  beforeAll(async () => {
+    await runMigrations();
+    config.EVAL_ENABLED = true;
+    app = await buildApp();
+    await app.ready();
+
+    const adminId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO users (id, role, name, lat, lng) VALUES ($1, 'admin', 'Admin', 12.9716, 77.5946)`,
+      [adminId]
+    );
+    adminToken = signToken({ id: adminId, role: 'admin', name: 'Admin' });
+  });
+
+  afterAll(async () => {
+    if (app) await app.close();
+    await redis.quit();
+    await closePool();
+  });
+
+  it('stores pings in Redis GEO and returns nearest riders ordered by distance within radius', async () => {
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 3, restaurants: 0, customers: 0 },
+    });
+    const riders = seedRes.json().riders as Array<{ id: string; token: string }>;
+    const [rNear, rMid, rFar] = riders;
+
+    // Isolated test center far from default Bangalore seed coords
+    const baseLat = 19.076;
+    const baseLng = 72.8777;
+    const staleMumbai = await findNearestRiders({ lat: baseLat, lng: baseLng, radiusKm: 50, count: 200 });
+    if (staleMumbai.length > 0) {
+      await redis.zrem(REDIS_KEYS.ridersGeo, ...staleMumbai.map((r) => r.riderId));
+    }
+    const now = Date.now();
+
+    // Force fresh coordinates in Redis via location endpoint (reset prev coords first so no jump block)
+    await redis.del(
+      REDIS_KEYS.riderState(rNear.id),
+      REDIS_KEYS.riderState(rMid.id),
+      REDIS_KEYS.riderState(rFar.id)
+    );
+
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rNear.id}/location`,
+      headers: { authorization: `Bearer ${rNear.token}` },
+      payload: { lat: baseLat + 0.002, lng: baseLng, ts: now }, // ~0.22 km
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rMid.id}/location`,
+      headers: { authorization: `Bearer ${rMid.token}` },
+      payload: { lat: baseLat + 0.02, lng: baseLng, ts: now }, // ~2.22 km
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rFar.id}/location`,
+      headers: { authorization: `Bearer ${rFar.token}` },
+      payload: { lat: baseLat + 0.1, lng: baseLng, ts: now }, // ~11.1 km
+    });
+
+    const geopos = await redis.geopos(REDIS_KEYS.ridersGeo, rNear.id);
+    expect(geopos[0]).not.toBeNull();
+
+    const nearest = await findNearestRiders({ lat: baseLat, lng: baseLng, radiusKm: 5 });
+    expect(nearest.map((r) => r.riderId)).toEqual([rNear.id, rMid.id]);
+    expect(nearest[0].distanceKm).toBeLessThan(nearest[1].distanceKm);
+
+    const adminNearby = await app.inject({
+      method: 'GET',
+      url: `/api/admin/riders/nearby?lat=${baseLat}&lng=${baseLng}&radius=5`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminNearby.statusCode).toBe(200);
+    expect(adminNearby.json().riders.map((r: { rider_id: string }) => r.rider_id)).toEqual([
+      rNear.id,
+      rMid.id,
+    ]);
+  });
+
+  it('enforces ownership, validation, out-of-order stale drops, and >150 km/h jump rejection', async () => {
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 2, restaurants: 0, customers: 1 },
+    });
+    const { riders, customers } = seedRes.json();
+    const [r1, r2] = riders;
+    const cust = customers[0];
+
+    // Ownership 403
+    const otherRiderRes = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1.id}/location`,
+      headers: { authorization: `Bearer ${r2.token}` },
+      payload: { lat: 12.97, lng: 77.59 },
+    });
+    expect(otherRiderRes.statusCode).toBe(403);
+
+    const custPing = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1.id}/location`,
+      headers: { authorization: `Bearer ${cust.token}` },
+      payload: { lat: 12.97, lng: 77.59 },
+    });
+    expect(custPing.statusCode).toBe(403);
+
+    // Validation 400
+    const badLat = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1.id}/location`,
+      headers: { authorization: `Bearer ${r1.token}` },
+      payload: { lat: 95, lng: 77.59 },
+    });
+    expect(badLat.statusCode).toBe(400);
+
+    await redis.del(REDIS_KEYS.riderState(r1.id));
+    const t0 = Date.now();
+    const p1 = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1.id}/location`,
+      headers: { authorization: `Bearer ${r1.token}` },
+      payload: { lat: 12.9716, lng: 77.5946, ts: t0 },
+    });
+    expect(p1.statusCode).toBe(200);
+    expect(p1.json().status).toBe('accepted');
+
+    // Out-of-order ping (ts < t0) -> dropped as stale
+    const stale = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1.id}/location`,
+      headers: { authorization: `Bearer ${r1.token}` },
+      payload: { lat: 12.972, lng: 77.595, ts: t0 - 1000 },
+    });
+    expect(stale.statusCode).toBe(200);
+    expect(stale.json()).toEqual({ ok: true, status: 'stale', ignored: true });
+
+    // Impossible jump (~111 km in 5 seconds = ~80,000 km/h) -> ignored_jump
+    const jump = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${r1.id}/location`,
+      headers: { authorization: `Bearer ${r1.token}` },
+      payload: { lat: 13.9716, lng: 77.5946, ts: t0 + 5000 },
+    });
+    expect(jump.statusCode).toBe(200);
+    expect(jump.json()).toEqual({ ok: true, status: 'ignored_jump', ignored: true });
+
+    // Confirm Redis state still holds original coordinates
+    const stored = await redis.hgetall(REDIS_KEYS.riderState(r1.id));
+    expect(Number(stored.lat)).toBeCloseTo(12.9716, 4);
+  });
+
+  it('marks silent riders offline after OFFLINE_AFTER_SECONDS and restores online on next ping', async () => {
+    const prevOfflineSec = config.OFFLINE_AFTER_SECONDS;
+    config.OFFLINE_AFTER_SECONDS = 2;
+
+    const expiredHook = vi.fn(async () => {});
+    const onlineHook = vi.fn(async () => {});
+    registerRiderPresenceHooks({
+      expireOffersForRider: expiredHook,
+      onRiderOnline: onlineHook,
+    });
+
+    try {
+      const seedRes = await app.inject({
+        method: 'POST',
+        url: '/api/eval/actors',
+        payload: { riders: 1, restaurants: 0, customers: 0 },
+      });
+      const rider = seedRes.json().riders[0];
+
+      // Backdate lastseen by 3 seconds
+      await redis.zadd(REDIS_KEYS.ridersLastSeen, Date.now() - 3000, rider.id);
+
+      const swept = await sweepOfflineRiders();
+      expect(swept).toContain(rider.id);
+      expect(expiredHook).toHaveBeenCalledWith(rider.id);
+
+      const dbAfterSweep = await pool.query('SELECT is_online FROM riders WHERE user_id = $1', [
+        rider.id,
+      ]);
+      expect(dbAfterSweep.rows[0].is_online).toBe(false);
+      expect((await redis.geopos(REDIS_KEYS.ridersGeo, rider.id))[0]).toBeNull();
+
+      // Next ping brings rider back online and emits onRiderOnline
+      const pingBack = await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/location`,
+        headers: { authorization: `Bearer ${rider.token}` },
+        payload: { lat: rider.lat + 0.0002, lng: rider.lng, ts: Date.now() + 5000 },
+      });
+      expect(pingBack.statusCode).toBe(200);
+      expect(pingBack.json().status).toBe('accepted');
+      expect(onlineHook).toHaveBeenCalledWith(rider.id);
+
+      const dbAfterPing = await pool.query('SELECT is_online FROM riders WHERE user_id = $1', [
+        rider.id,
+      ]);
+      expect(dbAfterPing.rows[0].is_online).toBe(true);
+      expect((await redis.geopos(REDIS_KEYS.ridersGeo, rider.id))[0]).not.toBeNull();
+
+      // Explicit /offline and /online endpoints
+      const offRes = await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/offline`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(offRes.statusCode).toBe(200);
+      expect(offRes.json().is_online).toBe(false);
+
+      const onRes = await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/online`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(onRes.statusCode).toBe(200);
+      expect(onRes.json().is_online).toBe(true);
+    } finally {
+      config.OFFLINE_AFTER_SECONDS = prevOfflineSec;
+    }
+  });
+
+  it('batches location history inserts in one multi-row query for active orders', async () => {
+    await redis.del(REDIS_KEYS.ridersHistoryQueue);
+
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 1, restaurants: 0, customers: 0 },
+    });
+    const rider = seedRes.json().riders[0];
+    const fakeOrderId = crypto.randomUUID();
+    await addRiderActiveOrder(rider.id, fakeOrderId);
+
+    const t0 = Date.now() + 5000;
+    for (let i = 0; i < 10; i++) {
+      const pingRes = await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/location`,
+        headers: { authorization: `Bearer ${rider.token}` },
+        payload: { lat: rider.lat + (i + 1) * 0.0001, lng: rider.lng, ts: t0 + i * 5000 },
+      });
+      expect(pingRes.json().status).toBe('accepted');
+    }
+
+    const inserted = await flushLocationHistoryBatch();
+    expect(inserted).toBe(10);
+
+    const rows = await pool.query(
+      'SELECT count(*)::int AS c FROM rider_location_history WHERE rider_id = $1',
+      [rider.id]
+    );
+    expect(rows.rows[0].c).toBe(10);
+
+    await removeRiderActiveOrder(rider.id, fakeOrderId);
+  });
+
+  it('micro load test: 2000 pings across 200 riders execute with ZERO Postgres queries in the hot path', async () => {
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 200, restaurants: 0, customers: 0 },
+    });
+    expect(seedRes.statusCode).toBe(200);
+    const riders = seedRes.json().riders as Array<{ id: string; lat: number; lng: number }>;
+
+    const querySpy = vi.spyOn(pool, 'query');
+    const startMs = performance.now();
+
+    try {
+      const baseTs = Date.now();
+      for (let round = 0; round < 10; round++) {
+        await Promise.all(
+          riders.map((r, idx) =>
+            ingestRiderLocation(r.id, {
+              lat: r.lat + round * 0.00005,
+              lng: r.lng + round * 0.00005,
+              ts: baseTs + (round + 1) * 5000 + idx,
+            })
+          )
+        );
+      }
+
+      const elapsedMs = performance.now() - startMs;
+      const pingsPerSec = Math.round((2000 / elapsedMs) * 1000);
+      console.info(
+        `[Phase 4 Load Test] 2000 pings across 200 riders finished in ${elapsedMs.toFixed(1)} ms (${pingsPerSec} pings/sec)`
+      );
+
+      expect(querySpy).not.toHaveBeenCalled();
+      expect(elapsedMs).toBeLessThan(10_000);
+    } finally {
+      querySpy.mockRestore();
+      await redis.del(REDIS_KEYS.ridersHistoryQueue);
+    }
+  });
+});

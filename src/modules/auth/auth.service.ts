@@ -30,7 +30,9 @@ export interface EvalActorsInput {
 export const REDIS_KEYS = {
   ridersGeo: 'riders:geo',
   ridersLastSeen: 'riders:lastseen',
+  ridersHistoryQueue: 'riders:history_queue',
   riderState: (id: string) => `rider:${id}`,
+  riderActiveOrders: (id: string) => `rider:${id}:active_orders`,
 };
 
 function jitterCoord(lat: number, lng: number, maxKm: number): { lat: number; lng: number } {
@@ -280,6 +282,7 @@ export async function seedEvalActors(input: EvalActorsInput) {
         ts: String(nowMs),
         speed: '0',
         heading: '0',
+        online: '1',
       });
     }
     await pipe.exec();
