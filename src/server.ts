@@ -1,0 +1,44 @@
+import { buildApp } from './app';
+import { logger } from './common/logger';
+import { config } from './config';
+import { runMigrations } from './db/migrate';
+import { closePool } from './db/pool';
+import { redis } from './db/redis';
+
+async function main(): Promise<void> {
+  await runMigrations();
+  logger.info('Database migrations up to date');
+
+  let app: Awaited<ReturnType<typeof buildApp>> | null = null;
+
+  if (config.ROLE === 'all' || config.ROLE === 'api') {
+    app = await buildApp();
+    await app.listen({ port: config.PORT, host: config.HOST });
+    logger.info({ port: config.PORT, host: config.HOST }, 'HTTP API server listening');
+  }
+
+  if (config.ROLE === 'all' || config.ROLE === 'worker') {
+    // Background workers will be started here in Phases 4-7
+    logger.info({ role: config.ROLE }, 'Worker runtime initialized');
+  }
+
+  const shutdown = async (signal: string) => {
+    logger.info({ signal }, 'Shutting down gracefully');
+    try {
+      if (app) await app.close();
+      await redis.quit();
+      await closePool();
+    } catch (err) {
+      logger.error({ err }, 'Error during shutdown');
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+main().catch((err) => {
+  logger.error({ err }, 'Fatal startup error');
+  process.exit(1);
+});
