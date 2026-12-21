@@ -7,6 +7,7 @@ import { config } from '../src/config';
 import { runMigrations } from '../src/db/migrate';
 import { closePool, pool } from '../src/db/pool';
 import { redis } from '../src/db/redis';
+import { runStaleOrderCleanupOnce } from '../src/modules/orders/staleCleanup';
 import { ORDER_STATUSES, TRANSITION_TABLE } from '../src/modules/orders/stateMachine';
 
 describe('Phase 2: Orders, State Machine, Idempotency', () => {
@@ -404,6 +405,133 @@ describe('Phase 2: Orders, State Machine, Idempotency', () => {
         await pool.query('DELETE FROM order_events WHERE order_id = ANY($1)', [ids]);
         await pool.query('DELETE FROM orders WHERE id = ANY($1)', [ids]);
       }
+    }
+  });
+
+  it('cancels stale unpaid/accepted/unassigned-ready orders once via SKIP LOCKED without touching assigned or picked-up orders', async () => {
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 2, restaurants: 0, customers: 0, rider_capacity: 2 },
+    });
+    const [offerRider, assignedRider] = seedRes.json().riders as Array<{ id: string }>;
+
+    const staleUnpaidId = crypto.randomUUID();
+    const freshPaidPlacedId = crypto.randomUUID();
+    const staleAcceptedId = crypto.randomUUID();
+    const staleReadyUnassignedId = crypto.randomUUID();
+    const staleReadyAssignedId = crypto.randomUUID();
+    const stalePickedUpId = crypto.randomUUID();
+    const ids = [
+      staleUnpaidId,
+      freshPaidPlacedId,
+      staleAcceptedId,
+      staleReadyUnassignedId,
+      staleReadyAssignedId,
+      stalePickedUpId,
+    ];
+
+    try {
+      await pool.query(
+        `INSERT INTO orders (id, customer_id, restaurant_id, items, total, delivery_fee, surge_multiplier, delivery_lat, delivery_lng, status, payment_status, created_at)
+         VALUES
+           ($1, $3, $4, '[]'::jsonb, 100, 25, 1.0, 12.97, 77.59, 'PLACED', 'unpaid', now() - interval '10 seconds'),
+           ($2, $3, $4, '[]'::jsonb, 100, 25, 1.0, 12.97, 77.59, 'PLACED', 'paid', now() - interval '10 seconds')`,
+        [staleUnpaidId, freshPaidPlacedId, customer.id, restaurant.id]
+      );
+
+      await pool.query(
+        `INSERT INTO orders (id, customer_id, restaurant_id, items, total, delivery_fee, surge_multiplier, delivery_lat, delivery_lng, status, payment_status, created_at, accepted_at)
+         VALUES ($1, $2, $3, '[]'::jsonb, 150, 25, 1.0, 12.97, 77.59, 'ACCEPTED', 'paid', now() - interval '15 seconds', now() - interval '10 seconds')`,
+        [staleAcceptedId, customer.id, restaurant.id]
+      );
+
+      await pool.query(
+        `INSERT INTO orders (id, customer_id, restaurant_id, items, total, delivery_fee, surge_multiplier, delivery_lat, delivery_lng, status, payment_status, rider_id, created_at, accepted_at, ready_at)
+         VALUES
+           ($1, $4, $5, '[]'::jsonb, 200, 25, 1.0, 12.97, 77.59, 'READY', 'paid', NULL, now() - interval '20 seconds', now() - interval '15 seconds', now() - interval '10 seconds'),
+           ($2, $4, $5, '[]'::jsonb, 200, 25, 1.0, 12.97, 77.59, 'READY', 'paid', $6, now() - interval '20 seconds', now() - interval '15 seconds', now() - interval '10 seconds'),
+           ($3, $4, $5, '[]'::jsonb, 200, 25, 1.0, 12.97, 77.59, 'PICKED_UP', 'paid', $6, now() - interval '20 seconds', now() - interval '15 seconds', now() - interval '10 seconds')`,
+        [staleReadyUnassignedId, staleReadyAssignedId, stalePickedUpId, customer.id, restaurant.id, assignedRider.id]
+      );
+
+      // Give stale READY unassigned order a pending offer and reserved slot, and give assignedRider 2 slots
+      await pool.query(
+        `INSERT INTO offers (order_id, rider_id, status, expires_at)
+         VALUES ($1, $2, 'pending', now() + interval '60 seconds')`,
+        [staleReadyUnassignedId, offerRider.id]
+      );
+      await pool.query(`UPDATE riders SET reserved_slots = 1 WHERE user_id = $1`, [offerRider.id]);
+      await pool.query(`UPDATE riders SET reserved_slots = 2 WHERE user_id = $1`, [assignedRider.id]);
+
+      // Drain any pre-existing open orders left by earlier test cases so counts isolate our 6 orders cleanly
+      await pool.query(
+        `UPDATE orders SET status = 'CANCELLED', cancelled_at = now()
+         WHERE status IN ('PLACED', 'ACCEPTED', 'READY') AND NOT (id = ANY($1))`,
+        [ids]
+      );
+
+      // Run two concurrent cleanups with batchLimit=2 to verify SKIP LOCKED + batch bound
+      const thresholds = { readyMinutes: 0.05, unpaidMinutes: 0.05, acceptedMinutes: 0.05, batchLimit: 2 };
+      const [c1, c2] = await Promise.all([
+        runStaleOrderCleanupOnce(thresholds),
+        runStaleOrderCleanupOnce(thresholds),
+      ]);
+      expect(c1).toBeLessThanOrEqual(2);
+      expect(c2).toBeLessThanOrEqual(2);
+      expect(c1 + c2).toBe(3);
+
+      // Third run is a no-op
+      expect(await runStaleOrderCleanupOnce(thresholds)).toBe(0);
+
+      const ordersRes = await pool.query<{ id: string; status: string; payment_status: string }>(
+        `SELECT id, status, payment_status FROM orders WHERE id = ANY($1)`,
+        [ids]
+      );
+      const byId = new Map(ordersRes.rows.map((r) => [r.id, r]));
+
+      expect(byId.get(staleUnpaidId)).toMatchObject({ status: 'CANCELLED', payment_status: 'unpaid' });
+      expect(byId.get(freshPaidPlacedId)).toMatchObject({ status: 'PLACED', payment_status: 'paid' });
+      expect(byId.get(staleAcceptedId)).toMatchObject({ status: 'CANCELLED', payment_status: 'refunded' });
+      expect(byId.get(staleReadyUnassignedId)).toMatchObject({ status: 'CANCELLED', payment_status: 'refunded' });
+      expect(byId.get(staleReadyAssignedId)).toMatchObject({ status: 'READY', payment_status: 'paid' });
+      expect(byId.get(stalePickedUpId)).toMatchObject({ status: 'PICKED_UP', payment_status: 'paid' });
+
+      // Pending offer was cancelled and slot released exactly once; assignedRider slots untouched
+      const offerRes = await pool.query<{ status: string }>(
+        `SELECT status FROM offers WHERE order_id = $1`,
+        [staleReadyUnassignedId]
+      );
+      expect(offerRes.rows[0].status).toBe('cancelled');
+
+      const ridersRes = await pool.query<{ user_id: string; reserved_slots: number }>(
+        `SELECT user_id, reserved_slots FROM riders WHERE user_id = ANY($1)`,
+        [[offerRider.id, assignedRider.id]]
+      );
+      const slotsByRider = new Map(ridersRes.rows.map((r) => [r.user_id, r.reserved_slots]));
+      expect(slotsByRider.get(offerRider.id)).toBe(0);
+      expect(slotsByRider.get(assignedRider.id)).toBe(2);
+
+      // Verify exact actor ('system') and payload reasons on ORDER_CANCELLED events
+      const evtsRes = await pool.query<{ order_id: string; actor: string; payload: { reason?: string } }>(
+        `SELECT order_id, actor, payload FROM order_events
+         WHERE order_id = ANY($1) AND type = 'ORDER_CANCELLED'`,
+        [[staleUnpaidId, staleAcceptedId, staleReadyUnassignedId]]
+      );
+      expect(evtsRes.rows).toHaveLength(3);
+      const reasonByOrder = new Map(evtsRes.rows.map((e) => [e.order_id, e]));
+      expect(reasonByOrder.get(staleUnpaidId)?.actor).toBe('system');
+      expect(reasonByOrder.get(staleUnpaidId)?.payload.reason).toBe('PAYMENT_TIMEOUT');
+      expect(reasonByOrder.get(staleAcceptedId)?.actor).toBe('system');
+      expect(reasonByOrder.get(staleAcceptedId)?.payload.reason).toBe('RESTAURANT_TIMEOUT');
+      expect(reasonByOrder.get(staleReadyUnassignedId)?.actor).toBe('system');
+      expect(reasonByOrder.get(staleReadyUnassignedId)?.payload.reason).toBe('STALE_UNASSIGNED');
+    } finally {
+      await pool.query('DELETE FROM offers WHERE order_id = ANY($1)', [ids]);
+      await pool.query('DELETE FROM order_events WHERE order_id = ANY($1)', [ids]);
+      await pool.query('DELETE FROM orders WHERE id = ANY($1)', [ids]);
+      await pool.query('DELETE FROM riders WHERE user_id = ANY($1)', [[offerRider.id, assignedRider.id]]);
+      await pool.query('DELETE FROM users WHERE id = ANY($1)', [[offerRider.id, assignedRider.id]]);
     }
   });
 });

@@ -17,6 +17,10 @@ import {
   startDelayClassifierWorker,
   stopDelayClassifierWorker,
 } from './modules/support/delay';
+import {
+  startStaleOrderCleanupWorker,
+  stopStaleOrderCleanupWorker,
+} from './modules/orders/staleCleanup';
 import { initTrackingHooks } from './modules/tracking/tracking.service';
 
 async function main(): Promise<void> {
@@ -43,6 +47,7 @@ async function main(): Promise<void> {
     startRiderPresenceWorkers();
     startDispatchWorkers();
     startDelayClassifierWorker();
+    startStaleOrderCleanupWorker();
     startedComponents.push(
       'dispatch-worker',
       'expiry-worker',
@@ -51,7 +56,8 @@ async function main(): Promise<void> {
       'surge-worker',
       'offline-sweeper',
       'location-history-batcher',
-      'delay-classifier'
+      'delay-classifier',
+      'stale-order-cleanup'
     );
   }
 
@@ -79,6 +85,7 @@ async function main(): Promise<void> {
       // 1. Stop accepting new HTTP traffic and close live SSE streams (via Fastify preClose)
       if (app) await app.close();
       // 2. Drain BullMQ dispatch/expiry workers and stop background sweepers
+      await stopStaleOrderCleanupWorker();
       await stopDelayClassifierWorker();
       await stopDispatchWorkers();
       // 3. Flush remaining buffered rider location history to PostgreSQL

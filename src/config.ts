@@ -82,6 +82,11 @@ const envSchema = z
     RATE_LIMIT_SUPPORT_RPM: z.coerce.number().positive().default(20),
     RATE_LIMIT_AUTH_RPM: z.coerce.number().positive().default(30),
     RATE_LIMIT_DEFAULT_RPM: z.coerce.number().positive().default(6000),
+
+    STALE_READY_MINUTES: z.coerce.number().positive().default(15),
+    STALE_UNPAID_MINUTES: z.coerce.number().positive().default(30),
+    STALE_ACCEPTED_MINUTES: z.coerce.number().positive().default(60),
+    STALE_CLEANUP_INTERVAL_MS: z.coerce.number().int().positive().default(60000),
   })
   .superRefine((data, ctx) => {
     const isProd = data.NODE_ENV === 'production';

@@ -106,6 +106,9 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `RATE_LIMIT_ENABLED` | `true` | Enables Redis Lua token-bucket rate limiter |
 | `SURGE_ENABLED` | `true` | Enables geohash demand/supply surge multiplier & high-surge dispatch load spreading |
 | `BATCHING_ENABLED` | `true` | Enables conservative 2-order batching on capacity-2+ riders |
+| `STALE_READY_MINUTES` | `15` | Auto-cancel unassigned `READY` orders older than N min (`STALE_UNASSIGNED`) |
+| `STALE_UNPAID_MINUTES` | `30` | Auto-cancel unpaid `PLACED` orders older than N min (`PAYMENT_TIMEOUT`) |
+| `STALE_ACCEPTED_MINUTES` | `60` | Auto-cancel `ACCEPTED` orders with no `READY` older than N min (`RESTAURANT_TIMEOUT`) |
 
 ---
 
@@ -406,16 +409,16 @@ bash scripts/contract-check.sh https://<YOUR_LIVE_HOST>
 npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test --bonus-check
 ```
 
-### Local 100-Rider / 300-Order Simulation Result (`docs/simulation-report.md`, `--shape grader`, Run `eb60350f`)
-- **Result (Bonuses ON)**: **PASS** (`300 / 300` orders delivered in `108.5 s`, throughput `165.9 orders/min`; 1 restaurant, 2 customers, 100 riders)
+### Local 100-Rider / 300-Order Simulation Result (`docs/simulation-report.md`, `--shape grader`, Run `b42546b2`)
+- **Result (Bonuses ON)**: **PASS** (`300 / 300` orders delivered in `117.9 s`, throughput `152.7 orders/min`; 1 restaurant, 2 customers, 100 riders)
 - **Result (All Bonus Flags OFF, Run `86e29817`)**: **PASS** (`300 / 300` orders delivered in `120.1 s`, throughput `149.9 orders/min`, `0` batched, `0` surge, `0` violations)
 - **Zero invariant violations**: `0` double assignments observed, `0` capacity breaches observed, `0` unexpected `429`s, `0` admin DB/Redis invariant violations
-- **Security & idempotency**: `15 / 15` duplicate keys deduped, `15 / 15` forged webhooks rejected (401), `15 / 15` webhook replays deduped, `34 / 34` late accepts rejected (409 `OFFER_EXPIRED`)
-- **Bonus checks (`--bonus-check`)**: Rate-limit probe `PASS` (`429` + `X-RateLimit-*`), Surge burst probe `PASS` (`2.50x`), `186 / 300` orders batched
+- **Security & idempotency**: `15 / 15` duplicate keys deduped, `15 / 15` forged webhooks rejected (401), `15 / 15` webhook replays deduped, `33 / 33` late accepts rejected (409 `OFFER_EXPIRED`)
+- **Bonus checks (`--bonus-check`)**: Rate-limit probe `PASS` (`429` + `X-RateLimit-*`), Surge burst probe `PASS` (`2.50x`), `206 / 300` orders batched
 - **READY → assigned latency**:
-  - Overall `p50`: `665 ms`
-  - Overall `p95`: `30964 ms` *(reflects ~11% deliberately ignored offers waiting one 30 s `OFFER_TTL_SECONDS` before moving to the next rider)*
-  - Non-ignored orders (`n=268`): **`p50 = 599 ms`**, **`p95 = 1058 ms`**
+  - Overall `p50`: `709 ms`
+  - Overall `p95`: `30721 ms` *(reflects ~11% deliberately ignored offers waiting one 30 s `OFFER_TTL_SECONDS` before moving to the next rider)*
+  - Non-ignored orders (`n=273`): **`p50 = 647 ms`**, **`p95 = 1622 ms`**
 
 ---
 
@@ -452,10 +455,15 @@ npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 
    bash scripts/smoke.sh https://203.0.113.10.sslip.io
    npm run simulate -- --base https://203.0.113.10.sslip.io --riders 100 --orders 300 --minutes 2 --report-out docs/simulation-report.md
    ```
-6. **Operations (logs, update, restart, backups)**:
+6. **Operations (logs, update, restart, backups, pre-submission reset)**:
    - Logs: `docker compose logs -f --tail=200 app`
    - Update & zero-guess deploy: `git pull && docker compose up -d --build`
    - Restart: `docker compose restart app`
+   - Clean pre-submission reset (wipes Postgres, Redis, and Caddy volumes cleanly and rebuilds):
+     ```bash
+     bash scripts/reset-live.sh
+     ```
+   - Background stale-order sweeper (`staleCleanup.ts`) runs every 60 s (`FOR UPDATE SKIP LOCKED`, bounded batch of 100/tick) and cancels stuck unassigned `READY` (`STALE_READY_MINUTES=15`), unpaid `PLACED` (`STALE_UNPAID_MINUTES=30`), and timed-out `ACCEPTED` (`STALE_ACCEPTED_MINUTES=60`) orders through the standard state machine.
    - Postgres backup:
      ```bash
      docker compose exec -T postgres pg_dump -U tomato tomato_live > backup_$(date +%F).sql

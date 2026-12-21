@@ -74,13 +74,15 @@ SHAPES=(
   "{\"restaurant_id\":\"${REST_ID}\",\"items\":[{\"price\":99,\"qty\":1}]}"
 )
 IDX=0
+SHAPE_IDS=()
 for BODY in "${SHAPES[@]}"; do
   RES=$(curl -fsS -X POST "${BASE_URL}/api/orders" \
     -H "Authorization: Bearer ${CUST_TOK}" \
     -H "Idempotency-Key: cc-${RUN_NONCE}-${IDX}" \
     -H "Content-Type: application/json" \
     -d "$BODY")
-  echo "$RES" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.id||d.status!=='PLACED'||typeof d.total!=='number') process.exit(1);"
+  SID=$(echo "$RES" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.id||d.status!=='PLACED'||typeof d.total!=='number') process.exit(1); console.log(d.id);")
+  SHAPE_IDS+=("$SID")
   IDX=$((IDX + 1))
 done
 
@@ -225,7 +227,13 @@ for _ in $(seq 1 26); do
 done
 [ "$GOT_429" = "1" ]
 
-# Clean up rider presence
+# Clean up all leftover test orders from step [2/8] and mark rider offline
+for SID in "${SHAPE_IDS[@]}"; do
+  curl -fsS -X POST "${BASE_URL}/api/orders/${SID}/cancel" \
+    -H "Authorization: Bearer ${CUST_TOK}" \
+    -H "Content-Type: application/json" \
+    -d '{"reason":"contract_check_cleanup"}' | grep -q '"status":"CANCELLED"'
+done
 curl -fsS -X POST "${BASE_URL}/api/riders/${RIDER_ID}/offline" -H "Authorization: Bearer ${RIDER_TOK}" >/dev/null
 
 echo "CONTRACT CHECK PASS: all compatibility assertions verified against ${BASE_URL}"
