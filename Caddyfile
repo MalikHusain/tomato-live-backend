@@ -1,0 +1,13 @@
+{$SITE_ADDRESS::80} {
+	encode gzip
+
+	handle /api/orders/*/track {
+		reverse_proxy app:3000 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy app:3000
+	}
+}

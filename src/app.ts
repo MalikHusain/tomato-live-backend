@@ -20,12 +20,15 @@ import { offersRoutes } from './modules/dispatch/offers.routes';
 import { ordersRoutes } from './modules/orders/orders.routes';
 import { paymentsRoutes } from './modules/payments/payments.routes';
 import { ridersRoutes } from './modules/riders/riders.routes';
+import { trackingRoutes } from './modules/tracking/tracking.routes';
+import { closeTrackingSubscribers, initTrackingHooks } from './modules/tracking/tracking.service';
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
       level: config.LOG_LEVEL,
     },
+    forceCloseConnections: 'idle',
     genReqId: () => crypto.randomUUID(),
   });
 
@@ -121,7 +124,12 @@ export async function buildApp(): Promise<FastifyInstance> {
   );
 
   registerAllDispatchHooks();
+  initTrackingHooks();
+  app.addHook('preClose', async () => {
+    await closeTrackingSubscribers();
+  });
   app.addHook('onClose', async () => {
+    await closeTrackingSubscribers();
     await closeDispatchQueues();
   });
 
@@ -131,6 +139,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(ridersRoutes);
   await app.register(offersRoutes);
   await app.register(adminRoutes);
+  await app.register(trackingRoutes);
 
   return app;
 }

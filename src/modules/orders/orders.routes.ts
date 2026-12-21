@@ -82,6 +82,7 @@ export const orderSchema = z.object({
   delay_reason: z.string().nullable(),
   eta_seconds: z.number().nullable(),
   eta_at: z.string().nullable(),
+  eta_state: z.string().nullable().optional(),
   version: z.number().int(),
 });
 

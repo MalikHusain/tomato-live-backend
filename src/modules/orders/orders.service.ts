@@ -47,6 +47,7 @@ export interface SerializedOrder {
   delay_reason: string | null;
   eta_seconds: number | null;
   eta_at: string | null;
+  eta_state: string | null;
   version: number;
 }
 
@@ -56,7 +57,11 @@ function roundMoney(n: number): number {
 
 export function serializeOrder(
   row: OrderRow,
-  eta: { eta_seconds: number | null; eta_at: string | null } = { eta_seconds: null, eta_at: null }
+  eta: { eta_seconds: number | null; eta_at: string | null; eta_state?: string | null } = {
+    eta_seconds: null,
+    eta_at: null,
+    eta_state: null,
+  }
 ): SerializedOrder {
   return {
     id: row.id,
@@ -85,6 +90,7 @@ export function serializeOrder(
     delay_reason: row.delay_reason,
     eta_seconds: eta.eta_seconds,
     eta_at: eta.eta_at,
+    eta_state: eta.eta_state ?? null,
     version: row.version,
   };
 }
@@ -273,7 +279,9 @@ export interface RiderSummary {
   last_seen_at: string | null;
 }
 
-export type EtaCalculatorFn = (order: OrderRow) => Promise<{ eta_seconds: number | null; eta_at: string | null }>;
+export type EtaCalculatorFn = (
+  order: OrderRow
+) => Promise<{ eta_seconds: number | null; eta_at: string | null; eta_state?: string | null }>;
 
 let etaCalculator: EtaCalculatorFn | null = null;
 export function registerEtaCalculator(fn: EtaCalculatorFn): void {

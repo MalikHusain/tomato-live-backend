@@ -13,6 +13,7 @@ import {
   startRiderPresenceWorkers,
   stopRiderPresenceWorkers,
 } from './modules/riders/riders.service';
+import { initTrackingHooks } from './modules/tracking/tracking.service';
 
 async function main(): Promise<void> {
   await runMigrations();
@@ -28,9 +29,11 @@ async function main(): Promise<void> {
 
   if (config.ROLE === 'api') {
     registerAllDispatchHooks();
+    initTrackingHooks();
   }
 
   if (config.ROLE === 'all' || config.ROLE === 'worker') {
+    initTrackingHooks();
     startRiderPresenceWorkers();
     startDispatchWorkers();
     logger.info({ role: config.ROLE }, 'Worker runtime initialized');
