@@ -20,6 +20,7 @@ import { offersRoutes } from './modules/dispatch/offers.routes';
 import { ordersRoutes } from './modules/orders/orders.routes';
 import { paymentsRoutes } from './modules/payments/payments.routes';
 import { ridersRoutes } from './modules/riders/riders.routes';
+import { supportRoutes } from './modules/support/support.routes';
 import { trackingRoutes } from './modules/tracking/tracking.routes';
 import { closeTrackingSubscribers, initTrackingHooks } from './modules/tracking/tracking.service';
 
@@ -140,6 +141,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(offersRoutes);
   await app.register(adminRoutes);
   await app.register(trackingRoutes);
+  await app.register(supportRoutes);
 
   return app;
 }

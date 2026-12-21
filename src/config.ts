@@ -53,6 +53,12 @@ const envSchema = z.object({
   LLM_API_KEY: z.string().optional().default(''),
   LLM_MODEL: z.string().default('gemini-2.5-flash'),
 
+  DELAY_PAYMENT_THRESHOLD_SEC: z.coerce.number().positive().default(180),
+  DELAY_PREP_THRESHOLD_SEC: z.coerce.number().positive().default(600),
+  DELAY_NO_RIDER_THRESHOLD_SEC: z.coerce.number().positive().default(180),
+  DELAY_SLOW_ACCEPT_OFFERS: z.coerce.number().int().positive().default(2),
+  DELAY_TRAVEL_BUFFER_SEC: z.coerce.number().positive().default(180),
+
   RATE_LIMIT_ENABLED: boolFlag,
   SURGE_ENABLED: boolFlag,
   BATCHING_ENABLED: boolFlag,

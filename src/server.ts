@@ -13,6 +13,10 @@ import {
   startRiderPresenceWorkers,
   stopRiderPresenceWorkers,
 } from './modules/riders/riders.service';
+import {
+  startDelayClassifierWorker,
+  stopDelayClassifierWorker,
+} from './modules/support/delay';
 import { initTrackingHooks } from './modules/tracking/tracking.service';
 
 async function main(): Promise<void> {
@@ -36,12 +40,14 @@ async function main(): Promise<void> {
     initTrackingHooks();
     startRiderPresenceWorkers();
     startDispatchWorkers();
+    startDelayClassifierWorker();
     logger.info({ role: config.ROLE }, 'Worker runtime initialized');
   }
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Shutting down gracefully');
     try {
+      await stopDelayClassifierWorker();
       await stopDispatchWorkers();
       await stopRiderPresenceWorkers();
       if (app) await app.close();
