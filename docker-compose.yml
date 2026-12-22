@@ -5,6 +5,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-tomato}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato}
       POSTGRES_DB: ${POSTGRES_DB:-tomato_live}
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -17,6 +19,8 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"
     volumes:
       - redisdata:/data
     healthcheck:
