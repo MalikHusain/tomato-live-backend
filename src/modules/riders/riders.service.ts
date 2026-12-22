@@ -3,6 +3,7 @@ import { AppError } from '../../common/errors';
 import { ORDER_CHANNEL_PREFIX } from '../../common/events';
 import { haversineKm } from '../../common/geoMath';
 import { logger } from '../../common/logger';
+import { recordSweeperTick } from '../../common/metrics';
 import { config } from '../../config';
 import { pool } from '../../db/pool';
 import { redis } from '../../db/redis';
@@ -247,8 +248,10 @@ export async function pruneOldLocationHistory(): Promise<number> {
  * Multi-instance safe: ZREM is atomic, so only the instance returning 1 processes that rider.
  */
 export async function sweepOfflineRiders(nowMs: number = Date.now()): Promise<string[]> {
+  const t0 = performance.now();
   const cutoffMs = nowMs - config.OFFLINE_AFTER_SECONDS * 1000;
   const markedOffline: string[] = [];
+  let examined = 0;
 
   for (let round = 0; round < 5; round++) {
     const staleIds = await redis.zrangebyscore(
@@ -259,6 +262,7 @@ export async function sweepOfflineRiders(nowMs: number = Date.now()): Promise<st
       0,
       500
     );
+    examined += staleIds.length;
     if (staleIds.length === 0) break;
 
     // Claim each candidate atomically in one pipeline so multiple instances never double-process
@@ -320,6 +324,7 @@ export async function sweepOfflineRiders(nowMs: number = Date.now()): Promise<st
     if (staleIds.length < 500) break;
   }
 
+  recordSweeperTick('offline_riders', performance.now() - t0, examined, markedOffline.length);
   return markedOffline;
 }
 

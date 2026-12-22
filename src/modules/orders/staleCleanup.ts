@@ -1,5 +1,6 @@
 import { AuthUser } from '../../common/auth';
 import { logger } from '../../common/logger';
+import { recordSweeperTick } from '../../common/metrics';
 import { config } from '../../config';
 import { withTx } from '../../db/pool';
 import { transitionOrderWithClient } from './stateMachine';
@@ -35,12 +36,14 @@ let inFlightSweep: Promise<number> | null = null;
 export async function runStaleOrderCleanupOnce(
   thresholds: StaleCleanupThresholds = {}
 ): Promise<number> {
+  const t0 = performance.now();
   const readySec = (thresholds.readyMinutes ?? config.STALE_READY_MINUTES) * 60;
   const unpaidSec = (thresholds.unpaidMinutes ?? config.STALE_UNPAID_MINUTES) * 60;
   const acceptedSec = (thresholds.acceptedMinutes ?? config.STALE_ACCEPTED_MINUTES) * 60;
   const batchLimit = Math.min(100, Math.max(1, thresholds.batchLimit ?? 100));
 
   const postCommits: Array<() => Promise<void>> = [];
+  let examined = 0;
 
   const cancelledCount = await withTx(async (client) => {
     const candidates = await client.query<{ id: string; stale_reason: StaleReason }>(
@@ -68,6 +71,7 @@ export async function runStaleOrderCleanupOnce(
        LIMIT $4`,
       [readySec, unpaidSec, acceptedSec, batchLimit]
     );
+    examined = candidates.rows.length;
 
     for (const row of candidates.rows) {
       if (!row.stale_reason) continue;
@@ -93,6 +97,8 @@ export async function runStaleOrderCleanupOnce(
       logger.warn({ err }, 'Post-commit hook error after stale order cleanup');
     });
   }
+
+  recordSweeperTick('stale_cleanup', performance.now() - t0, examined, cancelledCount);
 
   if (cancelledCount > 0) {
     logger.info({ cancelledCount }, 'Stale order cleanup cancelled expired orders');
