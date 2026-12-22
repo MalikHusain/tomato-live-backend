@@ -248,44 +248,76 @@ export async function pruneOldLocationHistory(): Promise<number> {
  */
 export async function sweepOfflineRiders(nowMs: number = Date.now()): Promise<string[]> {
   const cutoffMs = nowMs - config.OFFLINE_AFTER_SECONDS * 1000;
-  const staleIds = await redis.zrangebyscore(REDIS_KEYS.ridersLastSeen, '-inf', cutoffMs);
   const markedOffline: string[] = [];
 
-  for (const riderId of staleIds) {
-    const claimed = await redis.zrem(REDIS_KEYS.ridersLastSeen, riderId);
-    if (claimed !== 1) continue;
+  for (let round = 0; round < 5; round++) {
+    const staleIds = await redis.zrangebyscore(
+      REDIS_KEYS.ridersLastSeen,
+      '-inf',
+      cutoffMs,
+      'LIMIT',
+      0,
+      500
+    );
+    if (staleIds.length === 0) break;
 
-    const pipe = redis.pipeline();
-    pipe.zrem(REDIS_KEYS.ridersGeo, riderId);
-    pipe.hset(REDIS_KEYS.riderState(riderId), 'online', '0');
-    await pipe.exec();
+    // Claim each candidate atomically in one pipeline so multiple instances never double-process
+    const claimPipe = redis.pipeline();
+    for (const riderId of staleIds) {
+      claimPipe.zrem(REDIS_KEYS.ridersLastSeen, riderId);
+    }
+    const claimResults = await claimPipe.exec();
+    const claimedBatch: string[] = [];
+    for (let i = 0; i < staleIds.length; i++) {
+      if (claimResults?.[i]?.[1] === 1) {
+        claimedBatch.push(staleIds[i]);
+      }
+    }
+    if (claimedBatch.length === 0) break;
 
-    await pool.query(`UPDATE riders SET is_online = false WHERE user_id = $1`, [riderId]);
+    const cleanupPipe = redis.pipeline();
+    for (const riderId of claimedBatch) {
+      cleanupPipe.zrem(REDIS_KEYS.ridersGeo, riderId);
+      cleanupPipe.hset(REDIS_KEYS.riderState(riderId), 'online', '0');
+    }
+    await cleanupPipe.exec();
+
+    await pool.query(`UPDATE riders SET is_online = false WHERE user_id = ANY($1::uuid[])`, [
+      claimedBatch,
+    ]);
 
     if (hooks.expireOffersForRider) {
-      await hooks.expireOffersForRider(riderId);
+      const withPendingRes = await pool.query<{ rider_id: string }>(
+        `SELECT DISTINCT rider_id FROM offers WHERE rider_id = ANY($1::uuid[]) AND status = 'pending'`,
+        [claimedBatch]
+      );
+      for (const row of withPendingRes.rows) {
+        await hooks.expireOffersForRider(row.rider_id);
+      }
     }
 
     // Never silently drop active deliveries; log an ops warning event instead
-    const activeOrdersRes = await pool.query<{ id: string; status: string }>(
-      `SELECT id, status FROM orders WHERE rider_id = $1 AND status IN ('READY', 'PICKED_UP')`,
-      [riderId]
+    const activeOrdersRes = await pool.query<{ id: string; status: string; rider_id: string }>(
+      `SELECT id, status, rider_id FROM orders
+       WHERE rider_id = ANY($1::uuid[]) AND status IN ('READY', 'PICKED_UP')`,
+      [claimedBatch]
     );
     if (activeOrdersRes.rows.length > 0) {
-      logger.warn(
-        { riderId, activeOrders: activeOrdersRes.rows },
-        'Rider went offline while holding active orders'
-      );
       for (const ord of activeOrdersRes.rows) {
+        logger.warn(
+          { riderId: ord.rider_id, activeOrderId: ord.id },
+          'Rider went offline while holding active order'
+        );
         await pool.query(
           `INSERT INTO order_events (order_id, type, from_status, to_status, actor, payload)
            VALUES ($1, 'RIDER_OFFLINE_WARNING', $2, $2, 'system:presence_sweeper', $3::jsonb)`,
-          [ord.id, ord.status, JSON.stringify({ rider_id: riderId })]
+          [ord.id, ord.status, JSON.stringify({ rider_id: ord.rider_id })]
         );
       }
     }
 
-    markedOffline.push(riderId);
+    markedOffline.push(...claimedBatch);
+    if (staleIds.length < 500) break;
   }
 
   return markedOffline;
@@ -397,13 +429,20 @@ export async function getNearbyRidersAdmin(lat: number, lng: number, radiusKm: n
 let sweeperTimer: NodeJS.Timeout | null = null;
 let historyTimer: NodeJS.Timeout | null = null;
 let retentionTimer: NodeJS.Timeout | null = null;
+let inFlightOfflineSweep: Promise<string[]> | null = null;
 
 export function startRiderPresenceWorkers(): void {
   if (!sweeperTimer) {
     sweeperTimer = setInterval(() => {
-      void sweepOfflineRiders().catch((err) =>
-        logger.error({ err }, 'Error in offline rider sweeper')
-      );
+      if (inFlightOfflineSweep) return;
+      inFlightOfflineSweep = sweepOfflineRiders()
+        .catch((err) => {
+          logger.error({ err }, 'Error in offline rider sweeper');
+          return [];
+        })
+        .finally(() => {
+          inFlightOfflineSweep = null;
+        });
     }, 5_000);
     sweeperTimer.unref();
   }

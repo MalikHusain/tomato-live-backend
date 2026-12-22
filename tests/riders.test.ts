@@ -199,9 +199,24 @@ describe('Phase 4: Rider Location Store & Presence', () => {
       const seedRes = await app.inject({
         method: 'POST',
         url: '/api/eval/actors',
-        payload: { riders: 1, restaurants: 0, customers: 0 },
+        payload: { riders: 1, restaurants: 1, customers: 1 },
       });
       const rider = seedRes.json().riders[0];
+      const rest = seedRes.json().restaurants[0];
+      const cust = seedRes.json().customers[0];
+
+      // Seed a live pending offer so sweepOfflineRiders actually invokes expireOffersForRider
+      const offerOrderId = crypto.randomUUID();
+      await pool.query(
+        `INSERT INTO orders (id, customer_id, restaurant_id, items, total, delivery_fee, surge_multiplier, delivery_lat, delivery_lng, status, payment_status)
+         VALUES ($1, $2, $3, '[]'::jsonb, 100, 25, 1.0, 12.97, 77.59, 'READY', 'paid')`,
+        [offerOrderId, cust.id, rest.id]
+      );
+      await pool.query(
+        `INSERT INTO offers (order_id, rider_id, status, expires_at)
+         VALUES ($1, $2, 'pending', now() + interval '30 seconds')`,
+        [offerOrderId, rider.id]
+      );
 
       // Backdate lastseen by 3 seconds
       await redis.zadd(REDIS_KEYS.ridersLastSeen, Date.now() - 3000, rider.id);
@@ -209,6 +224,9 @@ describe('Phase 4: Rider Location Store & Presence', () => {
       const swept = await sweepOfflineRiders();
       expect(swept).toContain(rider.id);
       expect(expiredHook).toHaveBeenCalledWith(rider.id);
+
+      await pool.query('DELETE FROM offers WHERE order_id = $1', [offerOrderId]);
+      await pool.query('DELETE FROM orders WHERE id = $1', [offerOrderId]);
 
       const dbAfterSweep = await pool.query('SELECT is_online FROM riders WHERE user_id = $1', [
         rider.id,
@@ -326,6 +344,61 @@ describe('Phase 4: Rider Location Store & Presence', () => {
     } finally {
       querySpy.mockRestore();
       await redis.del(REDIS_KEYS.ridersHistoryQueue);
+    }
+  });
+
+  it('sweeps 500 stale riders in O(1) bounded DB/Redis round trips without blocking the pool', async () => {
+    const prevOfflineSec = config.OFFLINE_AFTER_SECONDS;
+    config.OFFLINE_AFTER_SECONDS = 5;
+
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 500, restaurants: 0, customers: 0 },
+    });
+    expect(seedRes.statusCode).toBe(200);
+    const riders = seedRes.json().riders as Array<{ id: string }>;
+
+    // Backdate all 500 riders into stale window in one pipeline
+    const staleScore = Date.now() - 10_000;
+    const zaddPipe = redis.pipeline();
+    for (const r of riders) {
+      zaddPipe.zadd(REDIS_KEYS.ridersLastSeen, staleScore, r.id);
+    }
+    await zaddPipe.exec();
+
+    const querySpy = vi.spyOn(pool, 'query');
+    const pipeSpy = vi.spyOn(redis, 'pipeline');
+
+    try {
+      const t0 = performance.now();
+      const [swept, poolProbe] = await Promise.all([
+        sweepOfflineRiders(),
+        pool.query('SELECT 1 AS ok'),
+      ]);
+      const elapsedMs = performance.now() - t0;
+
+      expect(poolProbe.rows[0].ok).toBe(1);
+      expect(swept.length).toBeGreaterThanOrEqual(500);
+      for (const r of riders) {
+        expect(swept).toContain(r.id);
+      }
+
+      // Bounded O(1)-batch round trips: at most ~6 DB queries (excluding our SELECT 1 probe)
+      // and <= 4 Redis pipelines even for 500 stale riders
+      expect(querySpy.mock.calls.length).toBeLessThanOrEqual(8);
+      expect(pipeSpy.mock.calls.length).toBeLessThanOrEqual(4);
+      expect(elapsedMs).toBeLessThan(3_000);
+
+      const sampleOnline = await pool.query<{ c: number }>(
+        `SELECT count(*)::int AS c FROM riders WHERE user_id = ANY($1::uuid[]) AND is_online = true`,
+        [riders.map((r) => r.id)]
+      );
+      expect(sampleOnline.rows[0].c).toBe(0);
+    } finally {
+      querySpy.mockRestore();
+      pipeSpy.mockRestore();
+      config.OFFLINE_AFTER_SECONDS = prevOfflineSec;
     }
   });
 });
