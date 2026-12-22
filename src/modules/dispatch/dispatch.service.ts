@@ -148,8 +148,13 @@ export async function scheduleDispatchBackoffRetry(orderId: string, delayMs: num
 /**
  * Clears backoff cooldowns and promotes any delayed retry jobs immediately when
  * capacity frees (DELIVERED, rider online, offer expired/rejected).
+ * Pass wakeTag for single-order events (exp/rej/off) so an active dispatch-<orderId>
+ * job cannot cause BullMQ jobId deduplication to drop the follow-up attempt.
  */
-export async function bypassDispatchBackoffAndWake(orderIds: string[]): Promise<void> {
+export async function bypassDispatchBackoffAndWake(
+  orderIds: string[],
+  wakeTag?: string
+): Promise<void> {
   if (orderIds.length === 0) return;
 
   const backoffKeys = orderIds.map((id) => `dispatch:backoff:${id}`);
@@ -174,12 +179,28 @@ export async function bypassDispatchBackoffAndWake(orderIds: string[]): Promise<
             if (!job) continue;
             const st = await job.getState().catch(() => 'unknown');
             if (st === 'delayed') {
-              await job.promote().catch(() => {});
-              return;
+              let promoted = false;
+              try {
+                await job.promote();
+                promoted = true;
+              } catch {
+                promoted = false;
+              }
+              if (promoted) return;
             }
           }
         }
-        await enqueueDispatch(orderId);
+        // If wakeTag wasn't given but the primary dispatch-<orderId> job is currently active
+        // (mid-scan before the slot freed), enqueue a single deduped '-wake' follow-up job.
+        let effectiveTag = wakeTag;
+        if (!effectiveTag) {
+          const primaryJob = await q.getJob(`dispatch-${orderId}`).catch(() => undefined);
+          const primaryState = primaryJob ? await primaryJob.getState().catch(() => null) : null;
+          if (primaryState === 'active') {
+            effectiveTag = 'wake';
+          }
+        }
+        await enqueueDispatch(orderId, 0, effectiveTag);
       } catch (err) {
         logger.warn({ err, orderId }, 'Failed to bypass backoff and wake waiting order');
       }
@@ -576,7 +597,7 @@ export async function expireOffer(offerId: string, knownOrderId?: string): Promi
       await invalidateRiderOffersCache(res.riderId);
     }
     if (res.shouldRedispatch) {
-      await bypassDispatchBackoffAndWake([orderId]);
+      await bypassDispatchBackoffAndWake([orderId], `exp-${offerId}`);
     }
     await enqueueWaitingReadyOrders();
   }
@@ -640,7 +661,7 @@ export async function expireOffersForRider(riderId: string): Promise<number> {
       count++;
       await invalidateRiderOffersCache(riderId);
       if (res.shouldRedispatch) {
-        await enqueueDispatch(row.order_id, 0, `off-${row.id}`).catch(() => {});
+        await bypassDispatchBackoffAndWake([row.order_id], `off-${row.id}`);
       }
     }
   }
@@ -715,23 +736,38 @@ export async function sweepUnassignedReadyOrders(
 
 let waitingSweepTimer: NodeJS.Timeout | null = null;
 let waitingSweepInFlight: Promise<number> | null = null;
+let waitingSweepPendingAgain = false;
 
-export async function enqueueWaitingReadyOrders(): Promise<void> {
-  // Coalesce burst slot-free events over 100ms, cap wakeup batch to 25, and avoid queue flooding
-  if (waitingSweepTimer || waitingSweepInFlight) return;
+function scheduleWaitingReadySweep(): void {
+  if (waitingSweepTimer) return;
   waitingSweepTimer = setTimeout(() => {
     waitingSweepTimer = null;
-    waitingSweepInFlight = (async () => {
-      const qWaiting = await getDispatchQueue().getWaitingCount().catch(() => 0);
-      if (qWaiting >= 30) return 0;
-      return sweepUnassignedReadyOrders(100, false, 25);
-    })()
+    if (waitingSweepInFlight) {
+      waitingSweepPendingAgain = true;
+      return;
+    }
+    waitingSweepPendingAgain = false;
+    waitingSweepInFlight = sweepUnassignedReadyOrders(100, false, 50)
       .catch(() => 0)
       .finally(() => {
         waitingSweepInFlight = null;
+        if (waitingSweepPendingAgain) {
+          waitingSweepPendingAgain = false;
+          scheduleWaitingReadySweep();
+        }
       });
-  }, 100);
+  }, 50);
   waitingSweepTimer.unref();
+}
+
+export async function enqueueWaitingReadyOrders(): Promise<void> {
+  // Coalesce burst slot-free events over 50ms while never dropping events that arrive mid-sweep;
+  // enqueueDispatch deduplicates per order so waiting orders cannot flood BullMQ.
+  if (waitingSweepInFlight) {
+    waitingSweepPendingAgain = true;
+    return;
+  }
+  scheduleWaitingReadySweep();
 }
 
 export async function getDelayedDispatchJobsCount(): Promise<number> {
@@ -1051,7 +1087,7 @@ export async function rejectOffer(
     await invalidateRiderOffersCache(riderId);
   }
   if (res.shouldRedispatch) {
-    await bypassDispatchBackoffAndWake([found.order_id]);
+    await bypassDispatchBackoffAndWake([found.order_id], `rej-${offerId}`);
   }
   if (!res.alreadyRejected) {
     await enqueueWaitingReadyOrders();
@@ -1248,6 +1284,14 @@ export async function closeDispatchQueues(): Promise<void> {
 
 export async function stopDispatchWorkers(): Promise<void> {
   await stopSurgeWorker();
+  if (waitingSweepTimer) {
+    clearTimeout(waitingSweepTimer);
+    waitingSweepTimer = null;
+  }
+  waitingSweepPendingAgain = false;
+  if (waitingSweepInFlight) {
+    await waitingSweepInFlight.catch(() => 0);
+  }
   if (readySweeperTimer) {
     clearInterval(readySweeperTimer);
     readySweeperTimer = null;
@@ -1256,13 +1300,19 @@ export async function stopDispatchWorkers(): Promise<void> {
     clearInterval(expirySweeperTimer);
     expirySweeperTimer = null;
   }
+  const workersToClose: Array<Promise<void>> = [];
   if (dispatchWorker) {
-    await dispatchWorker.close();
+    const w = dispatchWorker;
     dispatchWorker = null;
+    workersToClose.push(w.close());
   }
   if (expiryWorker) {
-    await expiryWorker.close();
+    const w = expiryWorker;
     expiryWorker = null;
+    workersToClose.push(w.close());
+  }
+  if (workersToClose.length > 0) {
+    await Promise.all(workersToClose);
   }
   await closeDispatchQueues();
 }

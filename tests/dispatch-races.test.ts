@@ -10,6 +10,7 @@ import { redis } from '../src/db/redis';
 import { REDIS_KEYS } from '../src/modules/auth/auth.service';
 import {
   attemptDispatchForOrder,
+  enqueueDispatch,
   getDelayedDispatchJobsCount,
   resetDispatchQueuesForTests,
   scheduleDispatchBackoffRetry,
@@ -583,6 +584,7 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
       await checkInvariantsZero();
     } finally {
       await stopDispatchWorkers();
+      await resetDispatchQueuesForTests();
       config.OFFER_TTL_SECONDS = prevTtl;
       config.DISPATCH_CONCURRENCY = prevConc;
     }
@@ -733,6 +735,7 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
       await checkInvariantsZero();
     } finally {
       await stopDispatchWorkers();
+      await resetDispatchQueuesForTests();
     }
   });
 
@@ -801,6 +804,7 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
       });
     } finally {
       await stopDispatchWorkers();
+      await resetDispatchQueuesForTests();
       config.OFFER_TTL_SECONDS = prevTtl;
       config.DISPATCH_EXCLUSION_COOLDOWN_SECONDS = prevCooldown;
     }
@@ -1025,10 +1029,21 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
 
       const order2Id = await createReadyOrder(cust.token, rest.id, rest.token);
       createdOrderIds.push(order2Id);
-      // Force long backoff (dispatch_attempts=6 -> 30s delay)
+      // Wait for initial dispatch attempt to finish & enter backoff cleanly before forcing 30s backoff
+      await waitUntil(async () => {
+        const r = await pool.query<{ dispatch_attempts: number }>(
+          `SELECT dispatch_attempts FROM orders WHERE id = $1`,
+          [order2Id]
+        );
+        return (r.rows[0]?.dispatch_attempts ?? 0) >= 1;
+      }, 5_000, 20);
+      // Force long backoff (dispatch_attempts=6 -> 30s delay) and flood >= 35 unrelated waiting jobs
       await pool.query(`UPDATE orders SET dispatch_attempts = 6 WHERE id = $1`, [order2Id]);
       await scheduleDispatchBackoffRetry(order2Id, 30_000);
       expect(await redis.get(`dispatch:backoff:${order2Id}`)).toBe('1');
+      await Promise.all(
+        Array.from({ length: 35 }, () => enqueueDispatch(crypto.randomUUID()))
+      );
 
       const tDeliver = performance.now();
       const delRes = await app.inject({
@@ -1135,9 +1150,6 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
       expect(metricsJson.bullmq).toHaveProperty('dispatch_delayed');
       expect(metricsJson.pg_pool).toHaveProperty('waiting');
     } finally {
-      await stopDispatchWorkers();
-      await resetDispatchQueuesForTests();
-      config.OFFER_TTL_SECONDS = prevTtl;
       for (const id of createdOrderIds) {
         await app.inject({
           method: 'POST',
@@ -1145,6 +1157,9 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
           headers: { authorization: `Bearer ${adminToken}` },
         });
       }
+      await stopDispatchWorkers();
+      await resetDispatchQueuesForTests();
+      config.OFFER_TTL_SECONDS = prevTtl;
     }
   });
 
