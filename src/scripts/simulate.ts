@@ -12,6 +12,7 @@ interface CliArgs {
   reportOut?: string;
   bonusCheck: boolean;
   shape: 'default' | 'grader';
+  pollMs: number;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -40,6 +41,7 @@ function parseArgs(argv: string[]): CliArgs {
     reportOut: args['report-out'],
     bonusCheck: args['bonus-check'] === 'true',
     shape: args.shape === 'grader' ? 'grader' : 'default',
+    pollMs: Math.max(50, Number(args['poll-ms'] ?? 900)),
   };
 }
 
@@ -444,7 +446,7 @@ async function main(): Promise<void> {
           }
         }
       }
-      await sleep(900);
+      await sleep(opts.pollMs);
     }
   });
 

@@ -454,6 +454,7 @@ export async function askSupport(
         status: null,
         tools_used: Array.from(toolsUsed),
         grounded: true,
+        source: 'fallback' as const,
         data: {},
       };
     }
@@ -470,6 +471,7 @@ export async function askSupport(
       status: null,
       tools_used: Array.from(toolsUsed),
       grounded: true,
+      source: 'fallback' as const,
       data: {},
     };
   }
@@ -536,11 +538,13 @@ export async function askSupport(
   }
 
   let finalAnswer: string;
+  let source: 'llm' | 'fallback';
   if (
     llmAnswer &&
     isAnswerGrounded(llmAnswer, Array.from(toolsUsed), truthStatus, truthEtaSec)
   ) {
     finalAnswer = llmAnswer;
+    source = 'llm';
   } else {
     toolsUsed.add('get_order_status');
     toolsUsed.add('get_rider_location_and_eta');
@@ -548,6 +552,7 @@ export async function askSupport(
       toolsUsed.add('get_delay_analysis');
     }
     finalAnswer = buildDeterministicAnswer(input.question, truth);
+    source = 'fallback';
   }
 
   return {
@@ -556,6 +561,7 @@ export async function askSupport(
     status: truthStatus,
     tools_used: Array.from(toolsUsed),
     grounded: true,
+    source,
     data: {
       order: orderStatus,
       tracking: riderEta,

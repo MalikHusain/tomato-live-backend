@@ -329,6 +329,7 @@ describe('Phase 7: AI Support & Delay Classification', () => {
     expect(ask1.statusCode).toBe(200);
     expect(ask1.json().order_id).toBe(order.id);
     expect(ask1.json().status).toBe('PLACED');
+    expect(ask1.json().source).toBe('llm');
     expect(ask1.json().answer).toContain('PLACED');
     expect(ask1.json().tools_used).toContain('get_latest_order_for_customer');
 
@@ -380,6 +381,7 @@ describe('Phase 7: AI Support & Delay Classification', () => {
     expect(guardRes.statusCode).toBe(200);
     expect(guardRes.json().status).toBe('READY');
     expect(guardRes.json().grounded).toBe(true);
+    expect(guardRes.json().source).toBe('fallback');
     expect(guardRes.json().answer).toContain('READY');
     expect(guardRes.json().answer).not.toContain('DELIVERED');
 

@@ -29,6 +29,7 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
             status: z.string().nullable(),
             tools_used: z.array(z.string()),
             grounded: z.boolean(),
+            source: z.enum(['llm', 'fallback']),
             data: z.record(z.unknown()),
           }),
           400: errorResponseSchema,
