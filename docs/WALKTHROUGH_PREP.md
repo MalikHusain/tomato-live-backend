@@ -132,3 +132,19 @@ While an offer is pending, the rider can ignore or reject it, or the order can c
 
 ### 38. How does batched ETA differ from single-order ETA?
 `computeBatchedEta()` (`src/modules/tracking/eta.service.ts`) sums road distance across pending pickups (nearest restaurant first if distinct) and remaining drops sorted **nearer drop first**, stopping at the target order's drop before dividing by smoothed speed and adding prep buffer.
+
+---
+
+### Offers Cache Questions
+
+### 39. How does `GET /api/riders/:id/offers` caching work, and how is invalidation wired?
+`listRiderPendingOffers()` (`src/modules/dispatch/dispatch.service.ts`) reads `rider:<id>:offers_ver`, `rider:<id>:offers_cache` (15 s TTL), and `rider:<id>` in one Redis pipeline (`readCachedRiderOffers()` in `src/common/offersCache.ts`), hitting Postgres only on a cache miss (including caching `[]` for idle riders). Whenever a rider's pending set changes, `invalidateRiderOffersCache(riderId)` pipelines `INCR offers_ver` and `DEL offers_cache` right after Postgres commit on all 5 mutation paths: offer creation (`publishCreatedOffer`), `acceptOffer`, `rejectOffer`, `expireOffer` / `expireOffersForRider`, and order cancellation (`transitionOrderWithClient` `afterCommit`).
+
+### 40. If offers are cached in Redis, why does Postgres remain the authority?
+`offersCache.ts` is strictly a read acceleration layer for rider polling. Every write (`acceptOffer`, `rejectOffer`, `expireOffer`) ignores Redis completely, acquires Postgres row locks (`order -> offer -> rider`), and validates `offer.status = 'pending' AND expires_at > now()` against the Postgres clock. A cached read can never create a double assignment, breach capacity, or grant a late accept.
+
+### 41. Why use a Lua check-and-set when populating the offers cache instead of a plain `SET`?
+Without version guarding, a slow cache-miss reader could query Postgres *before* a concurrent offer commit, wait while the writer commits and runs `DEL offers_cache`, and then overwrite Redis with the stale pre-commit snapshot for 15 s. `readCachedRiderOffers()` captures `offers_ver` before querying Postgres, and `SET_IF_VER_UNCHANGED_LUA` atomically refuses `SET` if `offers_ver` was `INCR`'d in the meantime.
+
+### 42. What happens on stale reads, TTL expiry, or a Redis `FLUSHALL` / outage?
+On every cache hit, `readCachedRiderOffers()` filters out entries with `Date.parse(expires_at) <= Date.now()` and refreshes `distance_km` from the rider's latest `rider:<id>` ping, so expired offers disappear immediately without waiting for the 2 s expiry sweeper; a 15 s TTL provides a bounded self-heal window. If Redis is flushed (`FLUSHALL`) or errors, both reads and invalidations fail open to Postgres cleanly and repopulate Redis on the next miss.

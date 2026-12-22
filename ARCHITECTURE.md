@@ -122,6 +122,12 @@ sequenceDiagram
 - Inside `acceptOffer()`, PostgreSQL evaluates `offer.status === 'pending' && offer.expires_at > now()` using the database server clock while holding row locks on `orders` and `offers`.
 - Even if BullMQ delayed jobs or the 2 s expiry sweeper have not executed yet, a late `accept` immediately fails with `409 OFFER_EXPIRED`, preventing a stale rider from stealing a re-queued order.
 
+### Rider Offers Read Cache (`src/common/offersCache.ts`)
+- **Why cache**: 100 online riders polling `GET /api/riders/:id/offers` every `300–900 ms` generate `111–333` 4-table `JOIN` queries/sec against Postgres, most returning `[]`. Serving polls from Redis (`rider:<id>:offers_cache`, `15 s` TTL) cuts idle and warm polling to **0 Postgres queries** and drops Postgres CPU by >3× under load.
+- **Invalidation**: `invalidateRiderOffersCache(riderId)` pipelines `INCR rider:<id>:offers_ver`, `EXPIRE offers_ver 3600`, and `DEL rider:<id>:offers_cache` immediately after commit across all 5 mutations that change a rider's pending set: offer creation (`publishCreatedOffer`), `acceptOffer`, `rejectOffer`, `expireOffer` / `expireOffersForRider`, and `CANCELLED` in `transitionOrderWithClient` `afterCommit`.
+- **Why Lua check-and-set (`SET_IF_VER_UNCHANGED_LUA`)**: On a cache miss, `readCachedRiderOffers()` snapshots `offers_ver` *before* querying Postgres. When `writeCachedRiderOffersIfUnchanged()` runs after Postgres returns, a Lua `EVAL` checks that `offers_ver` still matches the pre-query version before calling `SET`. If an offer was created, accepted, rejected, expired, or cancelled while the slow Postgres read was in flight, `offers_ver` has already incremented and the stale snapshot is discarded.
+- **Why Postgres stays the authority & stale/error handling**: The cache is strictly a read-through acceleration layer. All state transitions (`acceptOffer`, `rejectOffer`, `expireOffer`) still lock `orders` and `offers` `FOR UPDATE` in Postgres and verify `status` + `expires_at > now()`. On every cache hit, `readCachedRiderOffers()` filters `Date.parse(expires_at) > Date.now()` in memory (so expired offers disappear immediately before the 2 s expiry sweeper runs) and recomputes `distance_km` from the rider's latest Redis `rider:<id>` ping; a `15 s` TTL bounds worst-case drift, and any Redis `FLUSHALL` or error fails open cleanly to Postgres and repopulates the cache.
+
 ---
 
 ## 5. Location Writes & Presence at Scale

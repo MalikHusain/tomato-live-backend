@@ -1279,4 +1279,192 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
       config.OFFER_TTL_SECONDS = prevTtl;
     }
   });
+
+  it('GET /api/riders/:id/offers never returns accepted/rejected/expired/cancelled offers, handles 2-offer cap-2 riders, and recovers from Redis FLUSHALL', async () => {
+    await clearGeoNear(JAIPUR.lat, JAIPUR.lng);
+    const prevTtl = config.OFFER_TTL_SECONDS;
+    config.OFFER_TTL_SECONDS = 30;
+    const toCancel: string[] = [];
+
+    try {
+      const seedRes = await app.inject({
+        method: 'POST',
+        url: '/api/eval/actors',
+        payload: { riders: 1, restaurants: 1, customers: 1, near: JAIPUR, rider_capacity: 2 },
+      });
+      const { riders, restaurants, customers } = seedRes.json();
+      const rider = riders[0];
+      const rest = restaurants[0];
+      const cust = customers[0];
+
+      // 1) Capacity-2 rider receives 2 pending offers: warming cache on offer A, then creating offer B invalidates cache
+      const orderA = await createReadyOrder(cust.token, rest.id, rest.token);
+      toCancel.push(orderA);
+      await attemptDispatchForOrder(orderA);
+
+      const firstPoll = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(firstPoll.statusCode).toBe(200);
+      expect(firstPoll.json().offers).toHaveLength(1);
+      const offerA = firstPoll.json().offers[0].offer_id as string;
+
+      const orderB = await createReadyOrder(cust.token, rest.id, rest.token);
+      toCancel.push(orderB);
+      await attemptDispatchForOrder(orderB);
+
+      const bothPoll = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(bothPoll.statusCode).toBe(200);
+      const bothOffers = bothPoll.json().offers as Array<{ offer_id: string; order_id: string }>;
+      expect(bothOffers).toHaveLength(2);
+      expect(bothOffers.map((o) => o.order_id).sort()).toEqual([orderA, orderB].sort());
+      const offerB = bothOffers.find((o) => o.order_id === orderB)!.offer_id;
+
+      // 2) Accepted offer is immediately excluded (invalidated)
+      const accA = await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/offers/${offerA}/accept`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(accA.statusCode).toBe(200);
+
+      const afterAcceptPoll = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(afterAcceptPoll.json().offers.map((o: { offer_id: string }) => o.offer_id)).toEqual([
+        offerB,
+      ]);
+
+      // 3) Rejected offer is immediately excluded (invalidated)
+      const rejB = await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/offers/${offerB}/reject`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(rejB.statusCode).toBe(200);
+
+      const afterRejectPoll = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(afterRejectPoll.json().offers).toEqual([]);
+
+      // Wait past any 50ms slot-free sweep from rejectB and cancel orderB before FLUSHALL spy check
+      await new Promise((r) => setTimeout(r, 70));
+      await app.inject({
+        method: 'POST',
+        url: `/api/orders/${orderB}/cancel`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+
+      // 4) Redis FLUSHALL mid-run: falls back to Postgres, returns live offer, and repopulates cache
+      const orderC = await createReadyOrder(cust.token, rest.id, rest.token);
+      toCancel.push(orderC);
+      await attemptDispatchForOrder(orderC);
+
+      const warmC = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(warmC.json().offers).toHaveLength(1);
+      expect(warmC.json().offers[0].order_id).toBe(orderC);
+
+      await redis.flushall();
+
+      const countOffersQueries = (spy: ReturnType<typeof vi.spyOn>) =>
+        spy.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('FROM offers f')).length;
+
+      const querySpy = vi.spyOn(pool, 'query');
+      try {
+        const postFlushMiss = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        expect(postFlushMiss.statusCode).toBe(200);
+        expect(postFlushMiss.json().offers).toHaveLength(1);
+        expect(postFlushMiss.json().offers[0].order_id).toBe(orderC);
+        expect(countOffersQueries(querySpy)).toBe(1);
+
+        querySpy.mockClear();
+        const postFlushWarm = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        expect(postFlushWarm.statusCode).toBe(200);
+        expect(postFlushWarm.json().offers).toHaveLength(1);
+        expect(countOffersQueries(querySpy)).toBe(0);
+      } finally {
+        querySpy.mockRestore();
+      }
+
+      // 5) Cancelled offer is immediately excluded
+      await app.inject({
+        method: 'POST',
+        url: `/api/orders/${orderC}/cancel`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      const afterCancelC = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(afterCancelC.json().offers).toEqual([]);
+
+      // 6) Expired offer is excluded both before and after expiry sweeper runs (restore rider GEO after FLUSHALL)
+      await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/location`,
+        headers: { authorization: `Bearer ${rider.token}` },
+        payload: { lat: JAIPUR.lat, lng: JAIPUR.lng, ts: Date.now() + 10_000 },
+      });
+      config.OFFER_TTL_SECONDS = 1;
+      const orderD = await createReadyOrder(cust.token, rest.id, rest.token);
+      toCancel.push(orderD);
+      await attemptDispatchForOrder(orderD);
+
+      const warmD = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(warmD.json().offers).toHaveLength(1);
+
+      await new Promise((r) => setTimeout(r, 1150));
+      const expiredPreSweep = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(expiredPreSweep.json().offers).toEqual([]);
+
+      await sweepExpiredOffers();
+      const expiredPostSweep = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(expiredPostSweep.json().offers).toEqual([]);
+    } finally {
+      config.OFFER_TTL_SECONDS = prevTtl;
+      for (const id of toCancel) {
+        await app.inject({
+          method: 'POST',
+          url: `/api/orders/${id}/cancel`,
+          headers: { authorization: `Bearer ${adminToken}` },
+        });
+      }
+    }
+  });
 });
