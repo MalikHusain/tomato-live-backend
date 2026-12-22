@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app';
 import { signToken } from '../src/common/auth';
@@ -1145,6 +1145,123 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
           headers: { authorization: `Bearer ${adminToken}` },
         });
       }
+    }
+  });
+
+  it('GET /api/riders/:id/offers serves cached polls with zero Postgres queries and invalidates cleanly', async () => {
+    await clearGeoNear(JAIPUR.lat, JAIPUR.lng);
+    const prevTtl = config.OFFER_TTL_SECONDS;
+    config.OFFER_TTL_SECONDS = 1;
+
+    try {
+      const seedRes = await app.inject({
+        method: 'POST',
+        url: '/api/eval/actors',
+        payload: { riders: 1, restaurants: 1, customers: 1, near: JAIPUR, rider_capacity: 2 },
+      });
+      const { riders, restaurants, customers } = seedRes.json();
+      const rider = riders[0];
+      const rest = restaurants[0];
+      const cust = customers[0];
+
+      // 1) Cold miss hits Postgres once; warm hit takes 0 pool.query calls
+      const querySpy = vi.spyOn(pool, 'query');
+      try {
+        const missRes = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        expect(missRes.statusCode).toBe(200);
+        expect(missRes.json().offers).toEqual([]);
+        expect(querySpy).toHaveBeenCalledTimes(1);
+
+        querySpy.mockClear();
+        const hitRes = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        expect(hitRes.statusCode).toBe(200);
+        expect(hitRes.json().offers).toEqual([]);
+        expect(querySpy).toHaveBeenCalledTimes(0);
+      } finally {
+        querySpy.mockRestore();
+      }
+
+      // 2) Creating an offer invalidates cache immediately
+      const order1Id = await createReadyOrder(cust.token, rest.id, rest.token);
+      await attemptDispatchForOrder(order1Id);
+
+      const querySpy2 = vi.spyOn(pool, 'query');
+      let offer1Id = '';
+      try {
+        const afterOffer1 = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        expect(afterOffer1.statusCode).toBe(200);
+        expect(afterOffer1.json().offers).toHaveLength(1);
+        offer1Id = afterOffer1.json().offers[0].offer_id;
+        expect(querySpy2).toHaveBeenCalledTimes(1);
+
+        querySpy2.mockClear();
+        const warmOfferPoll = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        expect(warmOfferPoll.json().offers).toHaveLength(1);
+        expect(querySpy2).toHaveBeenCalledTimes(0);
+
+        // 3) Expired offer is filtered on cache read before expiry sweeper runs (still 0 PG calls)
+        await new Promise((r) => setTimeout(r, 1150));
+        querySpy2.mockClear();
+        const expiredCachePoll = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        expect(expiredCachePoll.json().offers).toEqual([]);
+        expect(querySpy2).toHaveBeenCalledTimes(0);
+      } finally {
+        querySpy2.mockRestore();
+      }
+
+      // Clean up expired offer & test cancel invalidation
+      await sweepExpiredOffers();
+      await app.inject({
+        method: 'POST',
+        url: `/api/orders/${order1Id}/cancel`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+
+      config.OFFER_TTL_SECONDS = 30;
+      const order2Id = await createReadyOrder(cust.token, rest.id, rest.token);
+      await attemptDispatchForOrder(order2Id);
+      const beforeCancel = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(beforeCancel.json().offers).toHaveLength(1);
+      expect(offer1Id).not.toBe('');
+
+      // 4) Cancelling order invalidates rider offer cache immediately
+      await app.inject({
+        method: 'POST',
+        url: `/api/orders/${order2Id}/cancel`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      const afterCancel = await app.inject({
+        method: 'GET',
+        url: `/api/riders/${rider.id}/offers`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      expect(afterCancel.json().offers).toEqual([]);
+    } finally {
+      config.OFFER_TTL_SECONDS = prevTtl;
     }
   });
 });

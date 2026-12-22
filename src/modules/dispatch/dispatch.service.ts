@@ -5,6 +5,12 @@ import { publishOrderEvent } from '../../common/events';
 import { haversineKm } from '../../common/geoMath';
 import { logger } from '../../common/logger';
 import { recordDispatchAttempt, recordSweeperTick } from '../../common/metrics';
+import {
+  invalidateRiderOffersCache,
+  readCachedRiderOffers,
+  RiderPendingOfferItem,
+  writeCachedRiderOffersIfUnchanged,
+} from '../../common/offersCache';
 import { config } from '../../config';
 import { pool, withTx } from '../../db/pool';
 import { createRedisClient, redis } from '../../db/redis';
@@ -343,6 +349,7 @@ export async function attemptDispatchForOrder(
 
   const publishCreatedOffer = async (offer: OfferRow) => {
     const ttlMs = Math.max(200, offer.expires_at.getTime() - Date.now());
+    await invalidateRiderOffersCache(offer.rider_id);
     await Promise.all([
       enqueueOfferExpiry(offer.id, orderId, ttlMs).catch((err) =>
         logger.warn(
@@ -565,6 +572,9 @@ export async function expireOffer(offerId: string, knownOrderId?: string): Promi
   });
 
   if (res.expired) {
+    if (res.riderId) {
+      await invalidateRiderOffersCache(res.riderId);
+    }
     if (res.shouldRedispatch) {
       await bypassDispatchBackoffAndWake([orderId]);
     }
@@ -628,6 +638,7 @@ export async function expireOffersForRider(riderId: string): Promise<number> {
 
     if (res.expired) {
       count++;
+      await invalidateRiderOffersCache(riderId);
       if (res.shouldRedispatch) {
         await enqueueDispatch(row.order_id, 0, `off-${row.id}`).catch(() => {});
       }
@@ -727,7 +738,12 @@ export async function getDelayedDispatchJobsCount(): Promise<number> {
   return getDispatchQueue().getDelayedCount();
 }
 
-export async function listRiderPendingOffers(riderId: string) {
+export async function listRiderPendingOffers(riderId: string): Promise<RiderPendingOfferItem[]> {
+  const cachedRead = await readCachedRiderOffers(riderId);
+  if (cachedRead.hit) {
+    return cachedRead.offers;
+  }
+
   const res = await pool.query<{
     offer_id: string;
     order_id: string;
@@ -757,15 +773,9 @@ export async function listRiderPendingOffers(riderId: string) {
     [riderId]
   );
 
-  if (res.rows.length === 0) return [];
-
-  const cached = await redis.hgetall(`rider:${riderId}`);
-  const cachedLat = cached.lat ? Number(cached.lat) : undefined;
-  const cachedLng = cached.lng ? Number(cached.lng) : undefined;
-
-  return res.rows.map((row) => {
-    const rLat = cachedLat ?? row.rider_lat;
-    const rLng = cachedLng ?? row.rider_lng;
+  const items: RiderPendingOfferItem[] = res.rows.map((row) => {
+    const rLat = cachedRead.cachedLat ?? row.rider_lat;
+    const rLng = cachedRead.cachedLng ?? row.rider_lng;
     return {
       offer_id: row.offer_id,
       order_id: row.order_id,
@@ -780,6 +790,9 @@ export async function listRiderPendingOffers(riderId: string) {
       distance_km: Number(haversineKm(rLat, rLng, row.rest_lat, row.rest_lng).toFixed(3)),
     };
   });
+
+  await writeCachedRiderOffersIfUnchanged(riderId, cachedRead.verBefore, items);
+  return items;
 }
 
 export async function acceptOffer(
@@ -932,7 +945,10 @@ export async function acceptOffer(
   });
 
   if (!txResult.idempotent) {
-    await addRiderActiveOrder(riderId, txResult.order.id);
+    await Promise.all([
+      invalidateRiderOffersCache(riderId),
+      addRiderActiveOrder(riderId, txResult.order.id),
+    ]);
     await publishOrderEvent({
       type: 'rider_assigned',
       order_id: txResult.order.id,
@@ -1031,6 +1047,9 @@ export async function rejectOffer(
     }
   );
 
+  if (!res.alreadyRejected) {
+    await invalidateRiderOffersCache(riderId);
+  }
   if (res.shouldRedispatch) {
     await bypassDispatchBackoffAndWake([found.order_id]);
   }

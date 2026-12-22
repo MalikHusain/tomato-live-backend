@@ -2,6 +2,7 @@ import { PoolClient } from 'pg';
 import { AuthUser, UserRole } from '../../common/auth';
 import { AppError } from '../../common/errors';
 import { publishOrderEvent } from '../../common/events';
+import { invalidateRiderOffersCache } from '../../common/offersCache';
 import { withTx } from '../../db/pool';
 import { removeRiderActiveOrder } from '../riders/riders.service';
 
@@ -294,6 +295,10 @@ export async function transitionOrderWithClient(
 
     if ((toStatus === 'DELIVERED' || toStatus === 'CANCELLED') && updated.rider_id) {
       await removeRiderActiveOrder(updated.rider_id, updated.id);
+    }
+
+    if (toStatus === 'CANCELLED' && freedRiderIds.length > 0) {
+      await Promise.all(freedRiderIds.map((rid) => invalidateRiderOffersCache(rid)));
     }
 
     if (toStatus === 'READY') {
