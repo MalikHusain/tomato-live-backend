@@ -5,16 +5,36 @@
 > An async BullMQ dispatch worker offers READY orders to the nearest rider (Redis GEO) with 30 s offers, made race-safe by row locks, a partial unique index and atomic capacity reservation.
 > SSE live tracking with a continuously updated ETA, a tool-calling AI support agent grounded in real order data, tests, a 100-rider simulator, rate limiting and batching/surge bonuses.
 
-**Live Deployed URL**: `https://<YOUR_LIVE_HOST>` *(update after VPS deployment)*  
-**Interactive OpenAPI Docs**: `https://<YOUR_LIVE_HOST>/docs` (JSON spec at `/docs/json`)  
-**Architecture & Walkthrough**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) · [docs/simulation-report.md](docs/simulation-report.md)
+**Live URL**: `https://<LIVE_HOST>` *(update after VPS deployment)*  
+**Interactive OpenAPI Docs**: `https://<LIVE_HOST>/docs` (JSON spec at `/docs/json`)  
+**Docs & Reports**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) · [docs/simulation-report.md](docs/simulation-report.md) · [docs/perf-profile.md](docs/perf-profile.md) · [deploy/README-VPS.md](deploy/README-VPS.md)
 
 ### How Graders Can Test
 ```bash
-bash scripts/smoke.sh https://<YOUR_LIVE_HOST>
-bash scripts/contract-check.sh https://<YOUR_LIVE_HOST>
-npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 --orders 300 --minutes 2 --bonus-check
+export LIVE_BASE="https://<LIVE_HOST>"
+
+# 1. Automated full checks (smoke, contract compatibility, 100-rider/300-order simulator)
+bash deploy/post-deploy-check.sh "$LIVE_BASE"
+bash deploy/live-ai-check.sh "$LIVE_BASE"
+
+# 2. Inspect OpenAPI docs & seed test actors
+curl -fsS "$LIVE_BASE/docs/json" | head -c 300
+ACTORS=$(curl -fsS -X POST "$LIVE_BASE/api/eval/actors" -H "Content-Type: application/json" \
+  -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}')
+
+# 3. Sign & send a payment webhook (X-Signature: t=<unix>,v1=<HMAC-SHA256>)
+TS=$(date +%s)
+WH_BODY='{"id":"evt_grader_1","type":"payment.succeeded","data":{"order_id":"<ORDER_UUID>","amount":360}}'
+SIG=$(printf '%s' "${TS}.${WH_BODY}" | openssl dgst -sha256 -hmac "whsec_aiopen_r2_test" -hex | sed 's/^.* //')
+curl -sS -X POST "$LIVE_BASE/api/payments/webhook" -H "Content-Type: application/json" -H "X-Signature: t=${TS},v1=${SIG}" -d "$WH_BODY"
+
+# 4. Watch live SSE order tracking
+curl -N -H "Authorization: Bearer <CUSTOMER_OR_RIDER_JWT>" "$LIVE_BASE/api/orders/<ORDER_UUID>/track"
 ```
+
+> **Grader Operational Notes**:
+> - **Seeded riders offline after 60 s**: Actors created via `POST /api/eval/actors` start online in Redis GEO/lastseen with `seeded=1` (their first GPS ping bypasses the >150 km/h jump guard), and go offline if silent for `OFFLINE_AFTER_SECONDS=60`. A fresh `POST /api/riders/:id/location` ping immediately brings them back online.
+> - **Stale-order cleanup**: A multi-instance-safe `SKIP LOCKED` background job runs every 60 s (max 100 orders/tick) to auto-cancel stuck orders: `READY` unassigned > `STALE_READY_MINUTES=15` (`STALE_UNASSIGNED`), `PLACED` unpaid > `STALE_UNPAID_MINUTES=30` (`PAYMENT_TIMEOUT`), and `ACCEPTED` without `READY` > `STALE_ACCEPTED_MINUTES=60` (`RESTAURANT_TIMEOUT`).
 
 ---
 
@@ -286,6 +306,7 @@ curl -sS "$BASE/api/admin/invariants" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS "$BASE/api/admin/riders/nearby?lat=12.9716&lng=77.5946&radius=5" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS "$BASE/api/admin/delays" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS "$BASE/api/admin/surge" -H "Authorization: Bearer $ADMIN_TOK"
+curl -sS "$BASE/api/admin/metrics" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS -X POST "$BASE/api/support/classify" \
   -H "Authorization: Bearer $ADMIN_TOK" -H "Content-Type: application/json" -d "{\"order_id\":\"$ORDER_ID\"}"
 ```
@@ -331,8 +352,8 @@ data: {"order_id":"...","status":"DELIVERED","at":"2026-12-21T10:30:00.000Z"}
 
 - **Tool-calling loop**: Uses `LlmProvider` (`GeminiProvider` via `LLM_API_KEY` + `LLM_MODEL`, 8 s timeout, max 4 iterations) over 5 ownership-enforced tools: `get_latest_order_for_customer`, `get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `get_delay_analysis`.
 - **Order resolution & prompt safety**: If `order_id` is omitted, extracts a UUID from `question` if present, else resolves to the customer's latest active order (or latest order). Missing and foreign orders both return `"I can't find that order."`. Order/item text is treated strictly as untrusted data.
-- **Negation-aware grounding guard**: Ensures at least one tool executed and any non-negated status or numeric ETA in the LLM reply agrees with live DB/Redis data; otherwise replaces the reply with the deterministic template.
-- **Deterministic fallback**: Runs automatically when `LLM_API_KEY` is unset or on provider error/timeout.
+- **Grounding & source reporting**: Response includes `"grounded": true` and `"source": "llm" | "fallback"`. Any non-negated status or numeric ETA mismatch in an LLM reply is replaced by the deterministic template.
+- **Deterministic fallback**: Runs automatically when `LLM_API_KEY` is unset or on provider error/timeout (`"source": "fallback"`). Verify live Gemini locally/on VPS with `bash deploy/live-ai-check.sh "$BASE"`.
 
 ```bash
 curl -sS -X POST "$BASE/api/support/ask" \
