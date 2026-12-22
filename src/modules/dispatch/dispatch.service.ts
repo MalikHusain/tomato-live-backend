@@ -86,6 +86,94 @@ export async function enqueueDispatch(
   );
 }
 
+/**
+ * Schedules at most ONE pending delayed retry job per order in BullMQ (alternating
+ * between `-retry-a` and `-retry-b` only if one is currently `active`), preventing
+ * unbounded delayed-set growth under sustained load.
+ */
+export async function scheduleDispatchBackoffRetry(orderId: string, delayMs: number): Promise<void> {
+  await redis
+    .set(`dispatch:backoff:${orderId}`, '1', 'PX', Math.max(1500, delayMs - 200))
+    .catch(() => {});
+
+  if (!dispatchWorker) return;
+
+  const q = getDispatchQueue();
+  const idA = `dispatch-retry-a-${orderId}`;
+  const idB = `dispatch-retry-b-${orderId}`;
+  const [jobA, jobB] = await Promise.all([q.getJob(idA), q.getJob(idB)]);
+  const [stateA, stateB] = await Promise.all([
+    jobA ? jobA.getState().catch(() => 'unknown') : Promise.resolve(null),
+    jobB ? jobB.getState().catch(() => 'unknown') : Promise.resolve(null),
+  ]);
+
+  // If a retry is already queued or delayed, do not add a second one
+  if (
+    stateA === 'delayed' ||
+    stateA === 'waiting' ||
+    stateA === 'prioritized' ||
+    stateB === 'delayed' ||
+    stateB === 'waiting' ||
+    stateB === 'prioritized'
+  ) {
+    return;
+  }
+
+  const targetId = stateA === 'active' ? idB : idA;
+  const targetJob = targetId === idA ? jobA : jobB;
+  const targetState = targetId === idA ? stateA : stateB;
+  if (targetJob && targetState !== 'active') {
+    await targetJob.remove().catch(() => {});
+  }
+
+  await q.add(
+    'dispatch',
+    { orderId },
+    {
+      jobId: targetId,
+      delay: Math.max(100, delayMs),
+      removeOnComplete: true,
+      removeOnFail: true,
+    }
+  );
+}
+
+/**
+ * Clears backoff cooldowns and promotes any delayed retry jobs immediately when
+ * capacity frees (DELIVERED, rider online, offer expired/rejected).
+ */
+export async function bypassDispatchBackoffAndWake(orderIds: string[]): Promise<void> {
+  if (orderIds.length === 0) return;
+
+  await redis.del(...orderIds.map((id) => `dispatch:backoff:${id}`)).catch(() => {});
+  const q = getDispatchQueue();
+
+  await Promise.all(
+    orderIds.map(async (orderId) => {
+      try {
+        const [jobA, jobB] = await Promise.all([
+          q.getJob(`dispatch-retry-a-${orderId}`),
+          q.getJob(`dispatch-retry-b-${orderId}`),
+        ]);
+        let promoted = false;
+        for (const job of [jobA, jobB]) {
+          if (!job) continue;
+          const st = await job.getState().catch(() => 'unknown');
+          if (st === 'delayed') {
+            await job.promote().catch(() => {});
+            promoted = true;
+          }
+        }
+        if (!promoted) {
+          await enqueueDispatch(orderId, 0, 'wake');
+        }
+      } catch (err) {
+        logger.warn({ err, orderId }, 'Failed to bypass backoff and wake waiting order');
+      }
+    })
+  );
+}
+
 export async function enqueueOfferExpiry(
   offerId: string,
   orderId: string,
@@ -118,6 +206,7 @@ export async function attemptDispatchForOrder(
     rider_id: string | null;
     restaurant_id: string;
     surge_multiplier: number;
+    dispatch_attempts: number;
     delivery_lat: number;
     delivery_lng: number;
     rest_lat: number;
@@ -125,7 +214,7 @@ export async function attemptDispatchForOrder(
     dispatch_exclude_after: Date | null;
     excluded_riders: string[] | null;
   }>(
-    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, o.surge_multiplier,
+    `SELECT o.id, o.status, o.rider_id, o.restaurant_id, o.surge_multiplier, o.dispatch_attempts,
             o.delivery_lat, o.delivery_lng, o.dispatch_exclude_after,
             u.lat AS rest_lat, u.lng AS rest_lng,
             ARRAY(
@@ -360,9 +449,10 @@ export async function attemptDispatchForOrder(
     }
   }
 
-  // Exclusion reset: if excluded riders exist and online riders are present nearby,
-  // reset exclusions after the 5s cooldown so offers cycle back to the nearest riders.
-  let nextDelayMs = 3000;
+  // Exponential backoff prevents retry storms when all city riders are busy, while
+  // capacity-freed / rider-online hooks still wake waiting orders immediately.
+  const expDelayMs = Math.min(30_000, 3_000 * Math.pow(2, Math.min(4, ord.dispatch_attempts)));
+  let nextDelayMs = expDelayMs;
   if (allowCooldownReset && excludeIds.length > 0) {
     const anyOnline = await findNearestRiders({
       lat: ord.rest_lat,
@@ -392,17 +482,15 @@ export async function attemptDispatchForOrder(
     }
   }
 
-  // No candidate available right now: increment attempts and retry with backoff
+  // No candidate available right now: increment attempts and schedule 1 deduped backoff retry
   await pool.query(
     `UPDATE orders SET dispatch_attempts = dispatch_attempts + 1, dispatch_state = 'pending' WHERE id = $1 AND status = 'READY' AND rider_id IS NULL`,
     [orderId]
   );
 
-  if (dispatchWorker) {
-    await enqueueDispatch(orderId, nextDelayMs, `retry-${Date.now()}`).catch((err) =>
-      logger.warn({ err, orderId }, 'Failed to schedule dispatch backoff retry')
-    );
-  }
+  await scheduleDispatchBackoffRetry(orderId, nextDelayMs).catch((err) =>
+    logger.warn({ err, orderId }, 'Failed to schedule dispatch backoff retry')
+  );
 
   return 'no_candidates';
 }
@@ -470,9 +558,7 @@ export async function expireOffer(offerId: string, knownOrderId?: string): Promi
 
   if (res.expired) {
     if (res.shouldRedispatch) {
-      await enqueueDispatch(orderId, 0, `exp-${offerId}`).catch((err) =>
-        logger.warn({ err, orderId }, 'Failed to re-enqueue dispatch after offer expiry')
-      );
+      await bypassDispatchBackoffAndWake([orderId]);
     }
     await enqueueWaitingReadyOrders();
   }
@@ -561,43 +647,61 @@ export async function sweepExpiredOffers(): Promise<number> {
   return count;
 }
 
-export async function sweepUnassignedReadyOrders(minAgeMs = 0): Promise<number> {
+export async function sweepUnassignedReadyOrders(
+  minAgeMs = 0,
+  respectBackoff = false
+): Promise<number> {
   const readyRes = await pool.query<{ id: string }>(
     `SELECT o.id
      FROM orders o
      WHERE o.status = 'READY'
        AND o.rider_id IS NULL
-       AND ($1::int <= 0 OR o.ready_at <= now() - make_interval(secs => $1::float8 / 1000.0))
+       AND ($1::int <= 0 OR o.dispatch_attempts > 0 OR o.ready_at <= now() - make_interval(secs => $1::float8 / 1000.0))
        AND NOT EXISTS (
          SELECT 1 FROM offers f
          WHERE f.order_id = o.id AND f.status IN ('pending', 'accepted')
        )
-     ORDER BY o.ready_at ASC NULLS LAST
+     ORDER BY o.dispatch_attempts ASC, o.ready_at ASC NULLS LAST
      LIMIT 50`,
     [minAgeMs]
   );
 
-  await Promise.all(
-    readyRes.rows.map((row) =>
-      enqueueDispatch(row.id).catch((err) =>
-        logger.warn({ err, orderId: row.id }, 'Sweeper failed to enqueue dispatch')
+  let rows = readyRes.rows;
+  if (respectBackoff && rows.length > 0) {
+    const backoffVals = await redis
+      .mget(rows.map((r) => `dispatch:backoff:${r.id}`))
+      .catch(() => [] as Array<string | null>);
+    rows = rows.filter((_, idx) => !backoffVals[idx]);
+  }
+
+  if (!respectBackoff) {
+    await bypassDispatchBackoffAndWake(rows.map((r) => r.id));
+  } else {
+    await Promise.all(
+      rows.map((row) =>
+        enqueueDispatch(row.id).catch((err) =>
+          logger.warn({ err, orderId: row.id }, 'Sweeper failed to enqueue dispatch')
+        )
       )
-    )
-  );
-  return readyRes.rows.length;
+    );
+  }
+  return rows.length;
 }
 
 let waitingSweepTimer: NodeJS.Timeout | null = null;
 
 export async function enqueueWaitingReadyOrders(): Promise<void> {
-  // Coalesce burst slot-free events over a short 100ms window and skip brand-new READY orders
-  // whose initial onOrderReady job is already in flight.
+  // Coalesce burst slot-free events over 25ms and bypass backoff immediately when capacity frees
   if (waitingSweepTimer) return;
   waitingSweepTimer = setTimeout(() => {
     waitingSweepTimer = null;
-    void sweepUnassignedReadyOrders(250).catch(() => {});
-  }, 100);
+    void sweepUnassignedReadyOrders(50, false).catch(() => {});
+  }, 25);
   waitingSweepTimer.unref();
+}
+
+export async function getDelayedDispatchJobsCount(): Promise<number> {
+  return getDispatchQueue().getDelayedCount();
 }
 
 export async function listRiderPendingOffers(riderId: string) {
@@ -629,6 +733,8 @@ export async function listRiderPendingOffers(riderId: string) {
      ORDER BY f.created_at ASC`,
     [riderId]
   );
+
+  if (res.rows.length === 0) return [];
 
   const cached = await redis.hgetall(`rider:${riderId}`);
   const cachedLat = cached.lat ? Number(cached.lat) : undefined;
@@ -1038,7 +1144,7 @@ export function startDispatchWorkers(): void {
 
   if (!readySweeperTimer) {
     readySweeperTimer = setInterval(() => {
-      void sweepUnassignedReadyOrders().catch((err) =>
+      void sweepUnassignedReadyOrders(0, true).catch((err) =>
         logger.error({ err }, 'Error in ready-orders dispatch sweeper')
       );
     }, 3_000);

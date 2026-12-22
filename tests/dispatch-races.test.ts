@@ -10,15 +10,19 @@ import { redis } from '../src/db/redis';
 import { REDIS_KEYS } from '../src/modules/auth/auth.service';
 import {
   attemptDispatchForOrder,
+  getDelayedDispatchJobsCount,
   resetDispatchQueuesForTests,
+  scheduleDispatchBackoffRetry,
   startDispatchWorkers,
   stopDispatchWorkers,
   sweepExpiredOffers,
+  sweepUnassignedReadyOrders,
 } from '../src/modules/dispatch/dispatch.service';
 import { findNearestRiders } from '../src/modules/riders/geo';
 import { sweepOfflineRiders } from '../src/modules/riders/riders.service';
 
 const PUNE = { lat: 18.5204, lng: 73.8567 };
+const JAIPUR = { lat: 26.9124, lng: 75.7873 };
 
 async function clearGeoNear(lat: number, lng: number, radiusKm = 30) {
   const existing = await findNearestRiders({ lat, lng, radiusKm, count: 500 });
@@ -927,5 +931,196 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
     expect(await redis.smembers(REDIS_KEYS.riderActiveOrders(assignedRider.id))).toEqual([]);
 
     await checkInvariantsZero();
+  });
+
+  it('deduplicates backoff retry jobs per waiting READY order without unbounded BullMQ delayed-set growth', async () => {
+    await clearGeoNear(JAIPUR.lat, JAIPUR.lng, 50);
+    await resetDispatchQueuesForTests();
+
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 0, restaurants: 1, customers: 1, near: JAIPUR },
+    });
+    const rest = seedRes.json().restaurants[0];
+    const cust = seedRes.json().customers[0];
+
+    const orderIds: string[] = [];
+    startDispatchWorkers();
+    try {
+      for (let i = 0; i < 5; i++) {
+        orderIds.push(await createReadyOrder(cust.token, rest.id, rest.token));
+      }
+
+      // Trigger multiple dispatch attempts, sweeper passes, and explicit retry scheduling for all 5 orders
+      for (let round = 0; round < 5; round++) {
+        await Promise.all(orderIds.map((id) => scheduleDispatchBackoffRetry(id, 20_000)));
+        await sweepUnassignedReadyOrders(0, true);
+      }
+
+      const delayedCount = await getDelayedDispatchJobsCount();
+      expect(delayedCount).toBeLessThanOrEqual(orderIds.length);
+      expect(delayedCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      await stopDispatchWorkers();
+      await resetDispatchQueuesForTests();
+      for (const id of orderIds) {
+        await app.inject({
+          method: 'POST',
+          url: `/api/orders/${id}/cancel`,
+          headers: { authorization: `Bearer ${adminToken}` },
+        });
+      }
+    }
+  });
+
+  it('bypasses exponential backoff so DELIVERED, rider-online, and offer-expired wake waiting READY orders within 500ms', async () => {
+    await clearGeoNear(JAIPUR.lat, JAIPUR.lng, 50);
+    await resetDispatchQueuesForTests();
+    const prevTtl = config.OFFER_TTL_SECONDS;
+    config.OFFER_TTL_SECONDS = 30;
+
+    const createdOrderIds: string[] = [];
+    startDispatchWorkers();
+
+    try {
+      const seedRes = await app.inject({
+        method: 'POST',
+        url: '/api/eval/actors',
+        payload: { riders: 1, restaurants: 1, customers: 1, near: JAIPUR, rider_capacity: 1 },
+      });
+      const rider = seedRes.json().riders[0];
+      const rest = seedRes.json().restaurants[0];
+      const cust = seedRes.json().customers[0];
+
+      // 1) Capacity freed via DELIVERED bypasses 30s backoff on waiting Order 2 (<500ms)
+      const order1Id = await createReadyOrder(cust.token, rest.id, rest.token);
+      createdOrderIds.push(order1Id);
+      await waitUntil(async () => {
+        const r = await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        return r.json().offers.some((o: { order_id: string }) => o.order_id === order1Id);
+      });
+      const off1 = (
+        await app.inject({
+          method: 'GET',
+          url: `/api/riders/${rider.id}/offers`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        })
+      ).json().offers[0];
+      await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/offers/${off1.offer_id}/accept`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+      await app.inject({
+        method: 'POST',
+        url: `/api/orders/${order1Id}/status`,
+        headers: { authorization: `Bearer ${rider.token}` },
+        payload: { status: 'PICKED_UP' },
+      });
+
+      const order2Id = await createReadyOrder(cust.token, rest.id, rest.token);
+      createdOrderIds.push(order2Id);
+      // Force long backoff (dispatch_attempts=6 -> 30s delay)
+      await pool.query(`UPDATE orders SET dispatch_attempts = 6 WHERE id = $1`, [order2Id]);
+      await scheduleDispatchBackoffRetry(order2Id, 30_000);
+      expect(await redis.get(`dispatch:backoff:${order2Id}`)).toBe('1');
+
+      const tDeliver = performance.now();
+      const delRes = await app.inject({
+        method: 'POST',
+        url: `/api/orders/${order1Id}/status`,
+        headers: { authorization: `Bearer ${rider.token}` },
+        payload: { status: 'DELIVERED' },
+      });
+      expect(delRes.statusCode).toBe(200);
+
+      await waitUntil(async () => {
+        const r = await pool.query(`SELECT 1 FROM offers WHERE order_id = $1 AND status = 'pending'`, [
+          order2Id,
+        ]);
+        return (r.rowCount ?? 0) > 0;
+      }, 5_000, 20);
+      expect(performance.now() - tDeliver).toBeLessThan(500);
+
+      // Clean up Order 2 offer and take rider offline for case (2)
+      await app.inject({
+        method: 'POST',
+        url: `/api/orders/${order2Id}/cancel`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/offline`,
+        headers: { authorization: `Bearer ${rider.token}` },
+      });
+
+      // 2) Rider comes online -> waiting Order 3 with 30s backoff is offered <500ms
+      const order3Id = await createReadyOrder(cust.token, rest.id, rest.token);
+      createdOrderIds.push(order3Id);
+      await pool.query(`UPDATE orders SET dispatch_attempts = 6 WHERE id = $1`, [order3Id]);
+      await scheduleDispatchBackoffRetry(order3Id, 30_000);
+
+      const tOnline = performance.now();
+      await app.inject({
+        method: 'POST',
+        url: `/api/riders/${rider.id}/location`,
+        headers: { authorization: `Bearer ${rider.token}` },
+        payload: { lat: rest.lat, lng: rest.lng, ts: Date.now() + 10_000 },
+      });
+      await waitUntil(async () => {
+        const r = await pool.query(`SELECT 1 FROM offers WHERE order_id = $1 AND status = 'pending'`, [
+          order3Id,
+        ]);
+        return (r.rowCount ?? 0) > 0;
+      }, 5_000, 20);
+      expect(performance.now() - tOnline).toBeLessThan(500);
+
+      // 3) Offer expiry on a waiting order with backoff bypasses backoff and re-offers <500ms
+      const seed2Res = await app.inject({
+        method: 'POST',
+        url: '/api/eval/actors',
+        payload: { riders: 1, restaurants: 0, customers: 0, near: JAIPUR, rider_capacity: 1 },
+      });
+      const rider2 = seed2Res.json().riders[0];
+      const off3 = (
+        await pool.query<{ id: string }>(
+          `SELECT id FROM offers WHERE order_id = $1 AND status = 'pending'`,
+          [order3Id]
+        )
+      ).rows[0];
+      await pool.query(`UPDATE offers SET expires_at = now() - interval '1 second' WHERE id = $1`, [
+        off3.id,
+      ]);
+      await scheduleDispatchBackoffRetry(order3Id, 30_000);
+
+      const tExpire = performance.now();
+      await sweepExpiredOffers();
+      await waitUntil(async () => {
+        const r = await pool.query(
+          `SELECT rider_id FROM offers WHERE order_id = $1 AND status = 'pending'`,
+          [order3Id]
+        );
+        return (r.rowCount ?? 0) > 0 && r.rows[0].rider_id === rider2.id;
+      }, 5_000, 20);
+      expect(performance.now() - tExpire).toBeLessThan(500);
+
+      await checkInvariantsZero();
+    } finally {
+      await stopDispatchWorkers();
+      await resetDispatchQueuesForTests();
+      config.OFFER_TTL_SECONDS = prevTtl;
+      for (const id of createdOrderIds) {
+        await app.inject({
+          method: 'POST',
+          url: `/api/orders/${id}/cancel`,
+          headers: { authorization: `Bearer ${adminToken}` },
+        });
+      }
+    }
   });
 });
