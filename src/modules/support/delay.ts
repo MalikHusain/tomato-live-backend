@@ -313,17 +313,20 @@ export async function sweepLateAndDeliveredOrders(): Promise<number> {
   const res = await pool.query<{ id: string }>(
     `SELECT id
      FROM orders
-     WHERE (
-       status NOT IN ('DELIVERED', 'CANCELLED')
-       AND promised_eta_at IS NOT NULL
-       AND promised_eta_at < now()
-       AND delay_reason IS NULL
-     ) OR (
-       status = 'DELIVERED'
-       AND delay_reason IS NULL
-     )
+     WHERE created_at >= now() - interval '24 hours'
+       AND (
+         (
+           status NOT IN ('DELIVERED', 'CANCELLED')
+           AND promised_eta_at IS NOT NULL
+           AND promised_eta_at < now()
+           AND delay_reason IS NULL
+         ) OR (
+           status = 'DELIVERED'
+           AND delay_reason IS NULL
+         )
+       )
      ORDER BY (status NOT IN ('DELIVERED', 'CANCELLED')) DESC, created_at DESC
-     LIMIT 200`
+     LIMIT 50`
   );
 
   let count = 0;
@@ -395,13 +398,20 @@ export async function getDelayStatsAdmin(sinceIso?: string) {
 }
 
 let delaySweeperTimer: NodeJS.Timeout | null = null;
+let inFlightDelaySweep: Promise<number> | null = null;
 
 export function startDelayClassifierWorker(): void {
   if (!delaySweeperTimer) {
     delaySweeperTimer = setInterval(() => {
-      void sweepLateAndDeliveredOrders().catch((err) =>
-        logger.error({ err }, 'Error in delay classifier sweeper')
-      );
+      if (inFlightDelaySweep) return;
+      inFlightDelaySweep = sweepLateAndDeliveredOrders()
+        .catch((err) => {
+          logger.error({ err }, 'Error in delay classifier sweeper');
+          return 0;
+        })
+        .finally(() => {
+          inFlightDelaySweep = null;
+        });
     }, 30_000);
     delaySweeperTimer.unref();
   }
