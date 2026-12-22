@@ -1,5 +1,6 @@
 import { haversineKm } from '../../common/geoMath';
 import { logger } from '../../common/logger';
+import { recordSweeperTick } from '../../common/metrics';
 import { config } from '../../config';
 import { pool } from '../../db/pool';
 import { OrderRow } from '../orders/stateMachine';
@@ -310,6 +311,7 @@ export async function classifyAndPersistOrderDelay(
 }
 
 export async function sweepLateAndDeliveredOrders(): Promise<number> {
+  const t0 = performance.now();
   const res = await pool.query<{ id: string }>(
     `SELECT id
      FROM orders
@@ -326,14 +328,16 @@ export async function sweepLateAndDeliveredOrders(): Promise<number> {
          )
        )
      ORDER BY (status NOT IN ('DELIVERED', 'CANCELLED')) DESC, created_at DESC
-     LIMIT 50`
+     LIMIT 10`
   );
 
   let count = 0;
-  for (const row of res.rows) {
-    const classified = await classifyAndPersistOrderDelay(row.id);
-    if (classified) count++;
+  for (let i = 0; i < res.rows.length; i += 5) {
+    const chunk = res.rows.slice(i, i + 5);
+    const results = await Promise.all(chunk.map((row) => classifyAndPersistOrderDelay(row.id)));
+    count += results.filter(Boolean).length;
   }
+  recordSweeperTick('delay_classifier', performance.now() - t0, res.rows.length, count);
   return count;
 }
 

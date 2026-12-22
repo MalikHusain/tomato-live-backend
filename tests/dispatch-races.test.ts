@@ -1110,6 +1110,30 @@ describe('Phase 5: Dispatch, Offers, Concurrency & Invariants', () => {
       expect(performance.now() - tExpire).toBeLessThan(500);
 
       await checkInvariantsZero();
+
+      // Verify admin-only /api/admin/metrics endpoint shape and role guard
+      const custMetrics = await app.inject({
+        method: 'GET',
+        url: '/api/admin/metrics',
+        headers: { authorization: `Bearer ${cust.token}` },
+      });
+      expect(custMetrics.statusCode).toBe(403);
+
+      const adminMetrics = await app.inject({
+        method: 'GET',
+        url: '/api/admin/metrics',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(adminMetrics.statusCode).toBe(200);
+      const metricsJson = adminMetrics.json();
+      expect(metricsJson.dispatch_attempts_total).toBeGreaterThanOrEqual(1);
+      expect(metricsJson.sweepers.unassigned_ready).toBeDefined();
+      expect(metricsJson.sweepers.expired_offers).toBeDefined();
+      expect(metricsJson.sweepers.offline_riders).toBeDefined();
+      expect(metricsJson.sweepers.delay_classifier).toBeDefined();
+      expect(metricsJson.sweepers.stale_cleanup).toBeDefined();
+      expect(metricsJson.bullmq).toHaveProperty('dispatch_delayed');
+      expect(metricsJson.pg_pool).toHaveProperty('waiting');
     } finally {
       await stopDispatchWorkers();
       await resetDispatchQueuesForTests();
