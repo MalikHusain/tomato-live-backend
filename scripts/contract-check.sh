@@ -215,17 +215,27 @@ for Q_BODY in \
 done
 
 echo "[8/8] Checking 429 rate-limit error envelope on /api/support/ask burst ..."
-GOT_429="0"
-for _ in $(seq 1 26); do
-  CODE=$(curl -sS -o "${TMP_DIR}/cc_429.json" -w "%{http_code}" -X POST "${BASE_URL}/api/support/ask" \
-    -H "Authorization: Bearer ${CUST2_TOK}" -H "Content-Type: application/json" -d '{"question":"Where is my order?"}')
-  if [ "$CODE" = "429" ]; then
-    assert_err_envelope "$(cat "${TMP_DIR}/cc_429.json")" "RATE_LIMITED"
-    GOT_429="1"
-    break
-  fi
-done
-[ "$GOT_429" = "1" ]
+BURST_429=$(node -e "
+  (async () => {
+    const resps = await Promise.all(Array.from({ length: 26 }, () =>
+      fetch('${BASE_URL}/api/support/ask', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ${CUST2_TOK}',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ question: 'Where is my order?' })
+      })
+    ));
+    const hit = resps.find((r) => r.status === 429);
+    if (!hit) {
+      console.error('No 429 returned across 26 parallel support/ask calls; statuses:', resps.map((r) => r.status).join(','));
+      process.exit(1);
+    }
+    console.log(await hit.text());
+  })().catch((e) => { console.error(e); process.exit(1); });
+")
+assert_err_envelope "$BURST_429" "RATE_LIMITED"
 
 # Clean up all leftover test orders from step [2/8] and mark rider offline
 for SID in "${SHAPE_IDS[@]}"; do
