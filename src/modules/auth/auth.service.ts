@@ -250,42 +250,43 @@ export async function seedEvalActors(input: EvalActorsInput) {
   }
 
   if (ids.length > 0) {
-    await withTx(async (client) => {
-      await client.query(
-        `INSERT INTO users (id, role, name, lat, lng)
-         SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::float8[], $5::float8[])`,
-        [ids, roles, names, lats, lngs]
-      );
-
-      if (riderList.length > 0) {
-        const riderIds = riderList.map((r) => r.id);
-        const capacities = riderList.map((r) => r.capacity);
-        await client.query(
-          `INSERT INTO riders (user_id, capacity, reserved_slots, is_online, last_seen_at)
-           SELECT u_id, cap, 0, true, now()
-           FROM unnest($1::uuid[], $2::int[]) AS t(u_id, cap)`,
-          [riderIds, capacities]
-        );
-      }
-    });
+    // Single Postgres round-trip (atomic CTE) minimizes remote latency (e.g. Render -> Neon)
+    await pool.query(
+      `WITH ins_users AS (
+         INSERT INTO users (id, role, name, lat, lng)
+         SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::float8[], $5::float8[])
+         RETURNING id, role
+       )
+       INSERT INTO riders (user_id, capacity, reserved_slots, is_online, last_seen_at)
+       SELECT id, $6::int, 0, true, now()
+       FROM ins_users
+       WHERE role = 'rider'`,
+      [ids, roles, names, lats, lngs, rider_capacity]
+    );
   }
 
   if (riderList.length > 0) {
-    // Pipeline Redis GEO + lastseen + per-rider hash so 500 riders seed in one round-trip
+    // Variadic GEOADD + ZADD + pipelined HSET in a single Redis round-trip
     const pipe = redis.pipeline();
+    const geoArgs: Array<string | number> = [];
+    const lastSeenArgs: Array<string | number> = [];
+    const nowStr = String(nowMs);
     for (const r of riderList) {
-      pipe.geoadd(REDIS_KEYS.ridersGeo, r.lng, r.lat, r.id);
-      pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, r.id);
+      geoArgs.push(r.lng, r.lat, r.id);
+      lastSeenArgs.push(nowMs, r.id);
       pipe.hset(REDIS_KEYS.riderState(r.id), {
         lat: String(r.lat),
         lng: String(r.lng),
-        ts: String(nowMs),
+        ts: nowStr,
         speed: '0',
         heading: '0',
         online: '1',
         seeded: '1',
       });
+      pipe.expire(REDIS_KEYS.riderState(r.id), 7200);
     }
+    pipe.geoadd(REDIS_KEYS.ridersGeo, ...(geoArgs as [number, number, string, ...(number | string)[]]));
+    pipe.zadd(REDIS_KEYS.ridersLastSeen, ...(lastSeenArgs as [number, string, ...(number | string)[]]));
     await pipe.exec();
   }
 

@@ -41,7 +41,43 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
+let cachedSecretStr = '';
+let cachedSecretKey: crypto.KeyObject | null = null;
+
+function getHmacKey(secret: string): crypto.KeyObject {
+  if (secret !== cachedSecretStr || !cachedSecretKey) {
+    cachedSecretStr = secret;
+    cachedSecretKey = crypto.createSecretKey(Buffer.from(secret, 'utf8'));
+  }
+  return cachedSecretKey;
+}
+
+const HS256_HEADER_B64 = Buffer.from('{"alg":"HS256","typ":"JWT"}').toString('base64url');
+const DURATION_RE = /^(\d+)([smhd])$/i;
+const UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+
+function parseDurationSeconds(expiresIn: string): number | null {
+  const m = DURATION_RE.exec(expiresIn.trim());
+  if (!m) return null;
+  return Number(m[1]) * UNIT_SECONDS[m[2].toLowerCase()];
+}
+
 export function signToken(user: AuthUser, expiresIn: string = config.JWT_EXPIRES_IN): string {
+  const ttlSec = parseDurationSeconds(expiresIn);
+  if (ttlSec !== null) {
+    // Tight-loop HS256 signing using cached KeyObject (avoids per-token createSecretKey / options overhead)
+    const iat = Math.floor(Date.now() / 1000);
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ sub: user.id, role: user.role, name: user.name, iat, exp: iat + ttlSec })
+    ).toString('base64url');
+    const signingInput = `${HS256_HEADER_B64}.${payloadB64}`;
+    const sig = crypto
+      .createHmac('sha256', getHmacKey(config.JWT_SECRET))
+      .update(signingInput)
+      .digest('base64url');
+    return `${signingInput}.${sig}`;
+  }
+
   const payload: JwtPayload = {
     sub: user.id,
     role: user.role,
@@ -53,11 +89,59 @@ export function signToken(user: AuthUser, expiresIn: string = config.JWT_EXPIRES
   });
 }
 
+// Bounded in-memory cache of recently verified HS256 tokens so repeated pings/polls skip redundant HMAC work
+const VERIFIED_JWT_CACHE_MAX = 512;
+const verifiedJwtCache = new Map<
+  string,
+  { user: AuthUser; expMs: number; cachedUntilMs: number; secret: string }
+>();
+
 export function verifyToken(token: string): AuthUser {
+  const nowMs = Date.now();
+  const cached = verifiedJwtCache.get(token);
+  if (
+    cached &&
+    cached.secret === config.JWT_SECRET &&
+    cached.cachedUntilMs > nowMs &&
+    cached.expMs > nowMs
+  ) {
+    return cached.user;
+  }
+
   try {
-    const decoded = jwt.verify(token, config.JWT_SECRET, {
-      algorithms: ['HS256'],
-    }) as jwt.JwtPayload;
+    const parts = token.split('.');
+    if (parts.length !== 3) {
+      throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired authentication token');
+    }
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+    };
+    if (!header || header.alg !== 'HS256') {
+      throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired authentication token');
+    }
+
+    // Native HMAC with cached KeyObject avoids jsonwebtoken's per-call createPublicKey() overhead
+    const expectedSig = crypto
+      .createHmac('sha256', getHmacKey(config.JWT_SECRET))
+      .update(`${headerB64}.${payloadB64}`)
+      .digest();
+    const actualSig = Buffer.from(sigB64, 'base64url');
+    if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+      throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired authentication token');
+    }
+
+    const decoded = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as jwt.JwtPayload;
+
+    const nowSec = Math.floor(nowMs / 1000);
+    if (typeof decoded.exp === 'number' && nowSec >= decoded.exp) {
+      throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired authentication token');
+    }
+    if (typeof decoded.nbf === 'number' && nowSec < decoded.nbf) {
+      throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired authentication token');
+    }
 
     if (
       !decoded ||
@@ -68,11 +152,27 @@ export function verifyToken(token: string): AuthUser {
       throw new AppError(401, 'UNAUTHORIZED', 'Invalid authentication token');
     }
 
-    return {
+    const user: AuthUser = {
       id: decoded.sub,
       role: decoded.role as UserRole,
       name: typeof decoded.name === 'string' ? decoded.name : '',
     };
+
+    const expMs = typeof decoded.exp === 'number' ? decoded.exp * 1000 : nowMs + 60_000;
+    if (expMs > nowMs) {
+      if (verifiedJwtCache.size >= VERIFIED_JWT_CACHE_MAX) {
+        const oldestKey = verifiedJwtCache.keys().next().value;
+        if (oldestKey !== undefined) verifiedJwtCache.delete(oldestKey);
+      }
+      verifiedJwtCache.set(token, {
+        user,
+        expMs,
+        cachedUntilMs: Math.min(expMs, nowMs + 10_000),
+        secret: config.JWT_SECRET,
+      });
+    }
+
+    return user;
   } catch (err) {
     if (err instanceof AppError) throw err;
     throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired authentication token');
@@ -101,6 +201,9 @@ function extractBearerToken(request: FastifyRequest, allowQueryToken = false): s
 
 export function createAuthenticateHook(options: { allowQueryToken?: boolean } = {}) {
   return async function authenticate(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
+    if (!options.allowQueryToken && request.user) {
+      return;
+    }
     const token = extractBearerToken(request, options.allowQueryToken ?? false);
     if (!token) {
       throw new AppError(401, 'UNAUTHORIZED', 'Missing authentication token');
