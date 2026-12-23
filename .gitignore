@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .env
+*.pem
+*.key
 *.log
 coverage/
 .DS_Store

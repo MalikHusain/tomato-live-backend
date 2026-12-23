@@ -16,7 +16,8 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV HOST=0.0.0.0
-ENV NODE_OPTIONS=--max-old-space-size=300
+# 1 GB heap ceiling fits a 4 GB VM comfortably with Postgres, Redis, and Caddy alongside
+ENV NODE_OPTIONS=--max-old-space-size=1024
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

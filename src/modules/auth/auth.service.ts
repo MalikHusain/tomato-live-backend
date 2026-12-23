@@ -250,7 +250,7 @@ export async function seedEvalActors(input: EvalActorsInput) {
   }
 
   if (ids.length > 0) {
-    // Single Postgres round-trip (atomic CTE) minimizes remote latency (e.g. Render -> Neon)
+    // Single Postgres round-trip (atomic CTE) minimizes round-trip latency across DB connections
     await pool.query(
       `WITH ins_users AS (
          INSERT INTO users (id, role, name, lat, lng)

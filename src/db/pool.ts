@@ -24,9 +24,6 @@ export function parseDatabaseSslConfig(
     ) {
       return { rejectUnauthorized: false };
     }
-    if (parsed.hostname.endsWith('.neon.tech')) {
-      return { rejectUnauthorized: false };
-    }
   } catch {
     // Malformed URL falls through to standard pg connection string handling
   }
@@ -50,7 +47,7 @@ export function buildPoolConfig(
 
 export const pool = new Pool(buildPoolConfig());
 
-// Prevent unhandled 'error' events from crashing Node when cloud DB computes (e.g. Neon) scale to zero
+// Prevent unhandled 'error' events from crashing Node on transient idle socket drops
 pool.on('error', (err) => {
   logger.warn({ err }, 'PostgreSQL pool idle client error');
 });
@@ -70,8 +67,8 @@ export interface ConnectRetryOptions {
 }
 
 /**
- * Retries pool.connect() with exponential backoff so Neon scale-to-zero cold starts
- * succeed gracefully instead of failing startup.
+ * Retries pool.connect() with exponential backoff so transient database cold-start
+ * or boot delays succeed gracefully instead of crashing startup.
  */
 export async function connectWithRetry(options: ConnectRetryOptions = {}): Promise<PoolClient> {
   const maxAttempts = options.maxAttempts ?? 6;
