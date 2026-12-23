@@ -121,8 +121,10 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `DISPATCH_CONCURRENCY` | `10` | BullMQ worker concurrency for dispatch and expiry workers |
 | `DISPATCH_RADIUS_KM` | `5` | Initial `GEOSEARCH` radius around restaurant (expands to 8 km and 10 km) |
 | `DISPATCH_EXCLUSION_COOLDOWN_SECONDS` | `5` | Cooldown before clearing offer exclusions when all nearby riders declined/timed out |
+| `LOW_RESOURCE_MODE` | `false` | Low-resource profile for free-tier hosts (`warn` logging, disables per-request logs, slower periodic sweepers, in-process token buckets, `PG_POOL_MAX=5`, `DISPATCH_CONCURRENCY=4`) |
+| `OVERLOAD_LAG_THRESHOLD_MS` | `500` (`250` in low-resource) | Event-loop lag ceiling above which non-critical `/api/support/*` & `/api/admin/*` routes return `503 OVERLOAD` (`Retry-After: 2`); `0` disables |
 | `LLM_API_KEY` | `""` | Optional Gemini API key; when empty/failing, deterministic fallback handles support queries |
-| `LLM_MODEL` | `gemini-2.5-flash` | Gemini model ID for REST `generateContent` tool calling |
+| `LLM_MODEL` | `gemini-2.5-flash` | Gemini model ID for REST `generateContent` tool calling (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.5-pro`, `gemini-2.0-flash`) |
 | `DELAY_PAYMENT_THRESHOLD_SEC` | `180` | `created_at -> paid_at` delay threshold |
 | `DELAY_PREP_THRESHOLD_SEC` | `600` | `accepted_at -> ready_at` prep threshold |
 | `DELAY_NO_RIDER_THRESHOLD_SEC` | `180` | `ready_at -> assigned_at` threshold when no rider accepted |
@@ -355,10 +357,12 @@ data: {"order_id":"...","status":"DELIVERED","at":"2026-12-21T10:30:00.000Z"}
 
 ## AI Support & Delay Classification (`POST /api/support/ask`)
 
-- **Tool-calling loop**: Uses `LlmProvider` (`GeminiProvider` via `LLM_API_KEY` + `LLM_MODEL`, 8 s timeout, max 4 iterations) over 5 ownership-enforced tools: `get_latest_order_for_customer`, `get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `get_delay_analysis`.
+- **Tool-calling loop**: Uses `LlmProvider` (`GeminiProvider` via `x-goog-api-key` header + `LLM_MODEL`, 8 s timeout, max 4 iterations) over 5 ownership-enforced tools: `get_latest_order_for_customer`, `get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `get_delay_analysis`.
+- **LLM Diagnostics (`GET /api/admin/metrics`)**: Exposes `llm_status` (`configured`, `model`, `calls`, `failures`, `last_ok_at`, `last_error_kind`, `last_error_detail` sanitized & capped at 200 chars — never logging keys or prompts) and `event_loop_lag` (`current_ms`, `smoothed_ms`, `p50_ms`, `p95_ms`, `max_ms`).
+- **Valid `LLM_MODEL` values**: Use current Google AI Studio Gemini REST model IDs such as `gemini-2.5-flash` (default, fast + tool calling), `gemini-2.5-flash-lite`, `gemini-2.5-pro`, or `gemini-2.0-flash` (older `gemini-1.5-*` models may return 404).
 - **Order resolution & prompt safety**: If `order_id` is omitted, extracts a UUID from `question` if present, else resolves to the customer's latest active order (or latest order). Missing and foreign orders both return `"I can't find that order."`. Order/item text is treated strictly as untrusted data.
 - **Grounding & source reporting**: Response includes `"grounded": true` and `"source": "llm" | "fallback"`. Any non-negated status or numeric ETA mismatch in an LLM reply is replaced by the deterministic template.
-- **Deterministic fallback**: Runs automatically when `LLM_API_KEY` is unset or on provider error/timeout (`"source": "fallback"`). Verify live Gemini locally/on VPS with `bash deploy/live-ai-check.sh "$BASE"`.
+- **Deterministic fallback**: Runs automatically when `LLM_API_KEY` is unset or on provider error/timeout (`"source": "fallback"`). Verify live Gemini + `llm_status` with `bash deploy/live-ai-check.sh "$BASE" --admin-token "$ADMIN_TOK"`.
 
 ```bash
 curl -sS -X POST "$BASE/api/support/ask" \
@@ -511,7 +515,8 @@ Tomato Live also supports zero-cost evaluation hosting via [render.yaml](render.
 3. **Render Docker Web Service (`plan: free`)**: Binds `0.0.0.0:$PORT` (injected by Render, default `3000`), emits direct SSE anti-buffering headers without Caddy (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`), and sets `NODE_OPTIONS=--max-old-space-size=300` (measured **`110–113 MB` avg / `117 MB` peak process RSS** and **`~90.4 MiB` peak container memory** during the 100-rider/300-order simulation, safely inside the `512 MB` container ceiling).
 4. **Keep-warm**: Add an UptimeRobot HTTP check on `https://<service>.onrender.com/health` every 5 minutes.
 
-### Known Limits on Free Tiers
+### Known Limits & Measured Capacity on Free Tiers (`LOW_RESOURCE_MODE=true`)
 - **Idle spin-down & SSE drops**: Render's free Web Service sleeps after ~15 minutes without inbound HTTP traffic (cold wake takes ~20–50 s) and terminates long-lived SSE connections on sleep/restart. UptimeRobot every 5 min mitigates idle sleep (within monthly free instance hours), while reconnects use `Last-Event-ID`.
-- **Neon cold-start latency & connection cap**: Neon's free tier scales compute to zero after 5 minutes of inactivity (~1–3 s wake latency on the first query) and enforces strict concurrent connection limits (`PG_POOL_MAX=8` keeps headroom).
+- **Neon cold-start latency & connection cap**: Neon's free tier scales compute to zero after 5 minutes of inactivity (~1–3 s wake latency on the first query) and enforces strict concurrent connection limits (`PG_POOL_MAX=5` with `LOW_RESOURCE_MODE=true` keeps headroom).
 - **25 MB volatile Redis**: Render Key Value free tier provides 25 MB RAM with no disk persistence and may evict keys if overloaded or restarted. PostgreSQL remains authoritative for all orders, offers, capacity slots, and rider online flags; active riders automatically re-populate Redis GEO/state on their next 5 s ping.
+- **CPU throttling & graceful overload guard**: Under `--cpus 0.25 --memory 512m`, `eval/actors` finishes in `328 ms` (`n=100`) / `763 ms` (`n=500`), container memory peaks at `~67 MiB`, and the 100-rider/300-order run completes `293/300` orders with `0` HTTP 5xx and `0` invariant violations. At extreme `--cpus 0.1 --memory 512m`, `eval/actors` still passes in `1.56 s` (`n=100`) / `2.40 s` (`n=500`), while 100 concurrent riders polling `/offers` saturate 1/10th CPU, queuing `pg_pool` until `HTTP 500` connection timeouts occur and `event_loop_lag` reaches `2.2 s`; the overload guard cleanly sheds non-critical `/api/admin/*` and `/api/support/*` routes (`503 OVERLOAD`, `Retry-After: 2`) while never shedding webhooks, location pings, offers, or order status transitions.

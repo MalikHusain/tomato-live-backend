@@ -15,8 +15,12 @@ services:
         value: all
       - key: NODE_OPTIONS
         value: --max-old-space-size=300
+      - key: LOW_RESOURCE_MODE
+        value: "true"
+      - key: OVERLOAD_LAG_THRESHOLD_MS
+        value: "250"
       - key: PG_POOL_MAX
-        value: "8"
+        value: "5"
       - key: EVAL_ENABLED
         value: "true"
       - key: DATABASE_URL
@@ -38,7 +42,7 @@ services:
       - key: OFFLINE_AFTER_SECONDS
         value: "60"
       - key: DISPATCH_CONCURRENCY
-        value: "10"
+        value: "4"
       - key: DISPATCH_RADIUS_KM
         value: "5"
       - key: REDIS_STREAM_MAXLEN

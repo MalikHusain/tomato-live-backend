@@ -11,7 +11,7 @@ This guide deploys Tomato Live as a single Docker Web Service (`ROLE=all`) on **
    ```text
    postgres://<user>:<password>@<endpoint>.neon.tech/<dbname>?sslmode=require
    ```
-4. Keep `PG_POOL_MAX=8` (default). Neon free tier has strict connection caps (~10–20 connections), and startup retries automatically (`connectWithRetry`) if Neon is waking from scale-to-zero.
+4. Keep `PG_POOL_MAX=5` with `LOW_RESOURCE_MODE=true` (recommended on Render free tier). Neon free tier has strict connection caps (~10–20 connections), and startup retries automatically (`connectWithRetry`) if Neon is waking from scale-to-zero.
 
 ---
 
@@ -40,7 +40,8 @@ This guide deploys Tomato Live as a single Docker Web Service (`ROLE=all`) on **
 - **Runtime**: Docker (`./Dockerfile`)
 - **Plan**: Free (`512 MB` RAM)
 - **Health Check Path**: `/health`
-- Set the environment variables listed in `render.yaml` (`NODE_ENV=production`, `PG_POOL_MAX=8`, `NODE_OPTIONS=--max-old-space-size=300`, `EVAL_ENABLED=true`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`, plus `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`).
+- Set the environment variables listed in `render.yaml` (`NODE_ENV=production`, `LOW_RESOURCE_MODE=true`, `OVERLOAD_LAG_THRESHOLD_MS=250`, `PG_POOL_MAX=5`, `DISPATCH_CONCURRENCY=4`, `NODE_OPTIONS=--max-old-space-size=300`, `EVAL_ENABLED=true`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`, plus `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`).
+- Optional AI Support: set `LLM_API_KEY` (Google AI Studio Gemini key) and `LLM_MODEL` (`gemini-2.5-flash` default, or `gemini-2.5-flash-lite` / `gemini-2.5-pro` / `gemini-2.0-flash`). Verify with `bash deploy/live-ai-check.sh "$LIVE_BASE" --admin-token "$ADMIN_TOKEN"` to inspect `llm_status`.
 
 ---
 
