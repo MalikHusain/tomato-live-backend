@@ -1,3 +1,4 @@
+import { config } from '../config';
 import { redis } from '../db/redis';
 import { logger } from './logger';
 
@@ -24,8 +25,16 @@ export async function appendOrderStreamEvent(
   try {
     const streamKey = `${ORDER_STREAM_PREFIX}${event.order_id}`;
     const serialized = JSON.stringify(event);
-    const id = await redis.xadd(streamKey, 'MAXLEN', '~', '100', '*', 'payload', serialized);
-    await redis.expire(streamKey, 86_400);
+    const id = await redis.xadd(
+      streamKey,
+      'MAXLEN',
+      '~',
+      String(config.REDIS_STREAM_MAXLEN),
+      '*',
+      'payload',
+      serialized
+    );
+    await redis.expire(streamKey, config.REDIS_STREAM_TTL_SECONDS);
     return id;
   } catch (err) {
     logger.warn({ err, orderId: event.order_id, type: event.type }, 'Failed to append order stream event');

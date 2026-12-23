@@ -58,6 +58,11 @@ function getDispatchQueue(): Queue<DispatchJobData> {
     dispatchQueue = new Queue<DispatchJobData>(DISPATCH_QUEUE_NAME, {
       connection: createRedisClient('bull-dispatch-q'),
       prefix: config.BULLMQ_PREFIX,
+      defaultJobOptions: {
+        removeOnComplete: true,
+        removeOnFail: { count: 25, age: 3600 },
+      },
+      streams: { events: { maxLen: 100 } },
     });
   }
   return dispatchQueue;
@@ -68,6 +73,11 @@ function getExpiryQueue(): Queue<ExpiryJobData> {
     expiryQueue = new Queue<ExpiryJobData>(EXPIRY_QUEUE_NAME, {
       connection: createRedisClient('bull-expiry-q'),
       prefix: config.BULLMQ_PREFIX,
+      defaultJobOptions: {
+        removeOnComplete: true,
+        removeOnFail: { count: 25, age: 3600 },
+      },
+      streams: { events: { maxLen: 100 } },
     });
   }
   return expiryQueue;
@@ -88,7 +98,7 @@ export async function enqueueDispatch(
       jobId,
       delay: delayMs,
       removeOnComplete: true,
-      removeOnFail: true,
+      removeOnFail: { count: 25 },
     }
   );
 }
@@ -140,7 +150,7 @@ export async function scheduleDispatchBackoffRetry(orderId: string, delayMs: num
       jobId: targetId,
       delay: Math.max(100, delayMs),
       removeOnComplete: true,
-      removeOnFail: true,
+      removeOnFail: { count: 25 },
     }
   );
 }
@@ -221,7 +231,7 @@ export async function enqueueOfferExpiry(
       jobId: `expire-${offerId}`,
       delay: Math.max(0, delayMs),
       removeOnComplete: true,
-      removeOnFail: true,
+      removeOnFail: { count: 25 },
     }
   );
 }

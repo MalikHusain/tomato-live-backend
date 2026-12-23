@@ -3,7 +3,7 @@ import { logger } from './common/logger';
 import { config } from './config';
 import { runMigrations } from './db/migrate';
 import { closePool } from './db/pool';
-import { redis } from './db/redis';
+import { checkRedisEvictionPolicy, redis } from './db/redis';
 import {
   registerAllDispatchHooks,
   startDispatchWorkers,
@@ -26,6 +26,7 @@ import { initTrackingHooks } from './modules/tracking/tracking.service';
 async function main(): Promise<void> {
   await runMigrations();
   logger.info('Database migrations up to date');
+  await checkRedisEvictionPolicy();
 
   let app: Awaited<ReturnType<typeof buildApp>> | null = null;
   const startedComponents: string[] = [];
