@@ -55,8 +55,8 @@ export async function recomputeSurgeCells(): Promise<{
       user_id: string;
       capacity: number;
       reserved_slots: number;
-      db_lat: number;
-      db_lng: number;
+      db_lat: number | null;
+      db_lng: number | null;
     }>(
       `SELECT r.user_id, r.capacity, r.reserved_slots, u.lat AS db_lat, u.lng AS db_lng
        FROM riders r
@@ -97,7 +97,7 @@ export async function recomputeSurgeCells(): Promise<{
       const geo = riderPositions[i];
       const lng = geo ? Number(geo[0]) : r.db_lng;
       const lat = geo ? Number(geo[1]) : r.db_lat;
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      if (lat === null || lng === null || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
       const hash = encodeGeohash(lat, lng, 5);
       freeSlotsByCell.set(hash, (freeSlotsByCell.get(hash) ?? 0) + freeSlots);
     }

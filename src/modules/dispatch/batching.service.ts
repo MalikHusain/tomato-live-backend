@@ -38,8 +38,8 @@ export async function findBatchCandidates(input: BatchCandidateInput): Promise<B
     rider_id: string;
     reserved_slots: number;
     capacity: number;
-    rider_db_lat: number;
-    rider_db_lng: number;
+    rider_db_lat: number | null;
+    rider_db_lng: number | null;
     existing_order_id: string;
     existing_status: 'READY' | 'PICKED_UP';
     existing_rest_id: string;
@@ -126,6 +126,14 @@ export async function findBatchCandidates(input: BatchCandidateInput): Promise<B
     const geo = geoPositions[i];
     const riderLat = geo ? Number(geo[1]) : row.rider_db_lat;
     const riderLng = geo ? Number(geo[0]) : row.rider_db_lng;
+    if (
+      riderLat === null ||
+      riderLng === null ||
+      !Number.isFinite(riderLat) ||
+      !Number.isFinite(riderLng)
+    ) {
+      continue;
+    }
     const riderToNewRestKm = haversineKm(riderLat, riderLng, input.restLat, input.restLng);
 
     // Detour bound <= nearestFreeDist + 150 m

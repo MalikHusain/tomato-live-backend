@@ -133,6 +133,7 @@ export async function ingestRiderLocation(
     online: '1',
     seeded: '0',
   });
+  writePipe.expire(stateKey, 7200);
 
   const shouldRecordHistory =
     activeOrders.length > 0 || sampleCounter++ % HISTORY_SAMPLE_MOD === 0;
@@ -146,6 +147,8 @@ export async function ingestRiderLocation(
         at: nowIso,
       })
     );
+    writePipe.ltrim(REDIS_KEYS.ridersHistoryQueue, -config.REDIS_HISTORY_MAXLEN, -1);
+    writePipe.expire(REDIS_KEYS.ridersHistoryQueue, 3600);
   }
 
   for (const orderId of activeOrders) {
@@ -174,6 +177,18 @@ export async function ingestRiderLocation(
       `UPDATE riders SET is_online = true, last_seen_at = now() WHERE user_id = $1`,
       [riderId]
     );
+    // Self-heal active_orders set in case Redis evicted/flushed keys mid-delivery
+    if (activeOrders.length === 0) {
+      const activeRes = await pool.query<{ id: string }>(
+        `SELECT id FROM orders WHERE rider_id = $1 AND status IN ('READY', 'PICKED_UP')`,
+        [riderId]
+      );
+      if (activeRes.rows.length > 0) {
+        const healedIds = activeRes.rows.map((r) => r.id);
+        activeOrders.push(...healedIds);
+        await redis.sadd(activeKey, ...healedIds);
+      }
+    }
     if (hooks.onRiderOnline) {
       await hooks.onRiderOnline(riderId);
     }
@@ -324,6 +339,99 @@ export async function sweepOfflineRiders(nowMs: number = Date.now()): Promise<st
     if (staleIds.length < 500) break;
   }
 
+  // Self-heal after Redis flush/eviction: mark Postgres-stale riders offline and
+  // rehydrate recently active online riders into Redis GEO/lastseen if Redis index emptied.
+  if (markedOffline.length === 0) {
+    const dbStaleRes = await pool.query<{ user_id: string }>(
+      `UPDATE riders
+       SET is_online = false
+       WHERE is_online = true
+         AND last_seen_at < now() - make_interval(secs => $1)
+       RETURNING user_id`,
+      [config.OFFLINE_AFTER_SECONDS]
+    );
+    if (dbStaleRes.rows.length > 0) {
+      const dbStaleIds = dbStaleRes.rows.map((r) => r.user_id);
+      const cleanupPipe = redis.pipeline();
+      for (const id of dbStaleIds) {
+        cleanupPipe.zrem(REDIS_KEYS.ridersLastSeen, id);
+        cleanupPipe.zrem(REDIS_KEYS.ridersGeo, id);
+        cleanupPipe.hset(REDIS_KEYS.riderState(id), 'online', '0');
+      }
+      await cleanupPipe.exec().catch(() => {});
+
+      if (hooks.expireOffersForRider) {
+        const withPendingRes = await pool.query<{ rider_id: string }>(
+          `SELECT DISTINCT rider_id FROM offers WHERE rider_id = ANY($1::uuid[]) AND status = 'pending'`,
+          [dbStaleIds]
+        );
+        for (const row of withPendingRes.rows) {
+          await hooks.expireOffersForRider(row.rider_id);
+        }
+      }
+      markedOffline.push(...dbStaleIds);
+    }
+
+    const [lastSeenCount, geoCount] = await Promise.all([
+      redis.zcard(REDIS_KEYS.ridersLastSeen).catch(() => -1),
+      redis.zcard(REDIS_KEYS.ridersGeo).catch(() => -1),
+    ]);
+    if (lastSeenCount === 0 && geoCount === 0) {
+      const activeRidersRes = await pool.query<{
+        user_id: string;
+        last_seen_at: Date;
+        lat: number | null;
+        lng: number | null;
+      }>(
+        `SELECT r.user_id,
+                r.last_seen_at,
+                COALESCE(h.lat, u.lat) AS lat,
+                COALESCE(h.lng, u.lng) AS lng
+         FROM riders r
+         JOIN users u ON u.id = r.user_id
+         LEFT JOIN LATERAL (
+           SELECT lat, lng
+           FROM rider_location_history
+           WHERE rider_id = r.user_id
+           ORDER BY at DESC
+           LIMIT 1
+         ) h ON true
+         WHERE r.is_online = true
+           AND r.last_seen_at >= now() - make_interval(secs => $1)
+         LIMIT 500`,
+        [config.OFFLINE_AFTER_SECONDS]
+      );
+      if (activeRidersRes.rows.length > 0) {
+        const activeIds = activeRidersRes.rows.map((r) => r.user_id);
+        const liveOrdersRes = await pool.query<{ id: string; rider_id: string }>(
+          `SELECT id, rider_id FROM orders WHERE rider_id = ANY($1::uuid[]) AND status IN ('READY', 'PICKED_UP')`,
+          [activeIds]
+        );
+        const restorePipe = redis.pipeline();
+        for (const r of activeRidersRes.rows) {
+          const tsMs = r.last_seen_at.getTime();
+          restorePipe.zadd(REDIS_KEYS.ridersLastSeen, tsMs, r.user_id);
+          // Rehydrate GEO strictly from latest known Postgres/history coordinates; skip riders with no stored location
+          if (r.lat !== null && r.lng !== null && Number.isFinite(r.lat) && Number.isFinite(r.lng)) {
+            restorePipe.geoadd(REDIS_KEYS.ridersGeo, r.lng, r.lat, r.user_id);
+            restorePipe.hset(REDIS_KEYS.riderState(r.user_id), {
+              lat: String(r.lat),
+              lng: String(r.lng),
+              ts: String(tsMs),
+              online: '1',
+              seeded: '1',
+            });
+            restorePipe.expire(REDIS_KEYS.riderState(r.user_id), 7200);
+          }
+        }
+        for (const ord of liveOrdersRes.rows) {
+          restorePipe.sadd(REDIS_KEYS.riderActiveOrders(ord.rider_id), ord.id);
+        }
+        await restorePipe.exec().catch(() => {});
+      }
+    }
+  }
+
   recordSweeperTick('offline_riders', performance.now() - t0, examined, markedOffline.length);
   return markedOffline;
 }
@@ -340,8 +448,8 @@ export async function setRiderPresence(
 
   const riderRes = await pool.query<{
     user_id: string;
-    lat: number;
-    lng: number;
+    lat: number | null;
+    lng: number | null;
   }>(
     `SELECT r.user_id, u.lat, u.lng
      FROM riders r
@@ -359,6 +467,7 @@ export async function setRiderPresence(
     const lat = coords?.lat ?? (cached.lat ? Number(cached.lat) : riderRow.lat);
     const lng = coords?.lng ?? (cached.lng ? Number(cached.lng) : riderRow.lng);
     const nowMs = Date.now();
+    const hasCoords = lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng);
 
     await pool.query(
       `UPDATE riders SET is_online = true, last_seen_at = now() WHERE user_id = $1`,
@@ -366,21 +475,30 @@ export async function setRiderPresence(
     );
 
     const pipe = redis.pipeline();
-    pipe.geoadd(REDIS_KEYS.ridersGeo, lng, lat, riderId);
     pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, riderId);
-    pipe.hset(REDIS_KEYS.riderState(riderId), {
-      lat: String(lat),
-      lng: String(lng),
-      ts: String(nowMs),
-      online: '1',
-    });
+    if (hasCoords) {
+      pipe.geoadd(REDIS_KEYS.ridersGeo, lng, lat, riderId);
+      pipe.hset(REDIS_KEYS.riderState(riderId), {
+        lat: String(lat),
+        lng: String(lng),
+        ts: String(nowMs),
+        online: '1',
+      });
+    } else {
+      pipe.hset(REDIS_KEYS.riderState(riderId), {
+        ts: String(nowMs),
+        online: '1',
+      });
+    }
     await pipe.exec();
 
     if (hooks.onRiderOnline) {
       await hooks.onRiderOnline(riderId);
     }
 
-    return { rider_id: riderId, is_online: true, lat, lng };
+    return hasCoords
+      ? { rider_id: riderId, is_online: true, lat, lng }
+      : { rider_id: riderId, is_online: true };
   }
 
   await pool.query(`UPDATE riders SET is_online = false WHERE user_id = $1`, [riderId]);
