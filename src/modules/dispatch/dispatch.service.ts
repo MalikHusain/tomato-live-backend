@@ -747,9 +747,11 @@ export async function sweepUnassignedReadyOrders(
 let waitingSweepTimer: NodeJS.Timeout | null = null;
 let waitingSweepInFlight: Promise<number> | null = null;
 let waitingSweepPendingAgain = false;
+let waitingSlotsFreedCount = 0;
 
 function scheduleWaitingReadySweep(): void {
   if (waitingSweepTimer) return;
+  const coalesceMs = config.LOW_RESOURCE_MODE ? 100 : 50;
   waitingSweepTimer = setTimeout(() => {
     waitingSweepTimer = null;
     if (waitingSweepInFlight) {
@@ -757,7 +759,11 @@ function scheduleWaitingReadySweep(): void {
       return;
     }
     waitingSweepPendingAgain = false;
-    waitingSweepInFlight = sweepUnassignedReadyOrders(100, false, 50)
+    // Scale wakeup batch to slots actually freed (avoids stampeding 50 orders when 1 slot frees)
+    const freed = Math.max(1, waitingSlotsFreedCount);
+    waitingSlotsFreedCount = 0;
+    const limit = Math.min(20, Math.max(2, freed));
+    waitingSweepInFlight = sweepUnassignedReadyOrders(100, false, limit)
       .catch(() => 0)
       .finally(() => {
         waitingSweepInFlight = null;
@@ -766,13 +772,14 @@ function scheduleWaitingReadySweep(): void {
           scheduleWaitingReadySweep();
         }
       });
-  }, 50);
+  }, coalesceMs);
   waitingSweepTimer.unref();
 }
 
 export async function enqueueWaitingReadyOrders(): Promise<void> {
-  // Coalesce burst slot-free events over 50ms while never dropping events that arrive mid-sweep;
+  // Coalesce burst slot-free events while bounding wakeup batch to freed capacity;
   // enqueueDispatch deduplicates per order so waiting orders cannot flood BullMQ.
+  waitingSlotsFreedCount = Math.min(50, waitingSlotsFreedCount + 1);
   if (waitingSweepInFlight) {
     waitingSweepPendingAgain = true;
     return;
@@ -1244,6 +1251,7 @@ export function startDispatchWorkers(): void {
   }
 
   let readySweepInFlight = false;
+  const readySweepIntervalMs = config.LOW_RESOURCE_MODE ? 5_000 : 3_000;
   if (!readySweeperTimer) {
     readySweeperTimer = setInterval(() => {
       if (readySweepInFlight) return;
@@ -1253,11 +1261,12 @@ export function startDispatchWorkers(): void {
         .finally(() => {
           readySweepInFlight = false;
         });
-    }, 3_000);
+    }, readySweepIntervalMs);
     readySweeperTimer.unref();
   }
 
   let expirySweepInFlight = false;
+  const expirySweepIntervalMs = config.LOW_RESOURCE_MODE ? 3_000 : 2_000;
   if (!expirySweeperTimer) {
     expirySweeperTimer = setInterval(() => {
       if (expirySweepInFlight) return;
@@ -1267,7 +1276,7 @@ export function startDispatchWorkers(): void {
         .finally(() => {
           expirySweepInFlight = false;
         });
-    }, 2_000);
+    }, expirySweepIntervalMs);
     expirySweeperTimer.unref();
   }
 
@@ -1299,6 +1308,7 @@ export async function stopDispatchWorkers(): Promise<void> {
     waitingSweepTimer = null;
   }
   waitingSweepPendingAgain = false;
+  waitingSlotsFreedCount = 0;
   if (waitingSweepInFlight) {
     await waitingSweepInFlight.catch(() => 0);
   }

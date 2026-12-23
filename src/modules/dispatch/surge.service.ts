@@ -197,11 +197,12 @@ let surgeTimer: NodeJS.Timeout | null = null;
 
 export function startSurgeWorker(): void {
   if (surgeTimer) return;
+  const intervalMs = 10_000;
   surgeTimer = setInterval(() => {
     void recomputeSurgeCells().catch((err) =>
       logger.error({ err }, 'Error in surge cell recompute worker')
     );
-  }, 10_000);
+  }, intervalMs);
   surgeTimer.unref();
 }
 

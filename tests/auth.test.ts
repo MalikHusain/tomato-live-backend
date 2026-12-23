@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { buildApp } from '../src/app';
+import { buildApp, isNonCriticalSheddablePath } from '../src/app';
+import { signToken } from '../src/common/auth';
+import { setEventLoopLagOverrideForTest } from '../src/common/metrics';
 import { config, loadConfig } from '../src/config';
 import { runMigrations } from '../src/db/migrate';
 import { closePool, pool, buildPoolConfig, connectWithRetry } from '../src/db/pool';
@@ -291,5 +293,98 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
       config: async () => ['maxmemory-policy', 'allkeys-lru'],
     });
     expect(mockLruPolicy).toBe('allkeys-lru');
+  });
+
+  it('LOW_RESOURCE_MODE defaults, admin event_loop_lag metric, and graceful overload shedding guard', async () => {
+    // 1) Config defaults under LOW_RESOURCE_MODE=true vs false
+    const lowCfg = loadConfig({
+      NODE_ENV: 'development',
+      LOW_RESOURCE_MODE: 'true',
+      DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_live',
+      REDIS_URL: 'redis://localhost:6379',
+    });
+    expect(lowCfg.LOW_RESOURCE_MODE).toBe(true);
+    expect(lowCfg.LOG_LEVEL).toBe('warn');
+    expect(lowCfg.PG_POOL_MAX).toBe(5);
+    expect(lowCfg.DISPATCH_CONCURRENCY).toBe(4);
+    expect(lowCfg.OVERLOAD_LAG_THRESHOLD_MS).toBe(250);
+
+    // 2) Graceful overload guard sheds only non-critical routes with 503 + Retry-After
+    expect(isNonCriticalSheddablePath('/api/support/ask')).toBe(true);
+    expect(isNonCriticalSheddablePath('/api/admin/metrics')).toBe(true);
+    expect(isNonCriticalSheddablePath('/api/admin/delays')).toBe(true);
+    expect(isNonCriticalSheddablePath('/api/payments/webhook')).toBe(false);
+    expect(isNonCriticalSheddablePath('/api/riders/123/location')).toBe(false);
+    expect(isNonCriticalSheddablePath('/api/riders/123/offers')).toBe(false);
+    expect(isNonCriticalSheddablePath('/api/orders')).toBe(false);
+    expect(isNonCriticalSheddablePath('/health')).toBe(false);
+
+    const adminTok = signToken({
+      id: '00000000-0000-4000-8000-000000000099',
+      role: 'admin',
+      name: 'OpsAdmin',
+    });
+
+    const metricsRes = await app.inject({
+      method: 'GET',
+      url: '/api/admin/metrics',
+      headers: { authorization: `Bearer ${adminTok}` },
+    });
+    expect(metricsRes.statusCode).toBe(200);
+    expect(metricsRes.json()).toMatchObject({
+      event_loop_lag: {
+        current_ms: expect.any(Number),
+        smoothed_ms: expect.any(Number),
+        p50_ms: expect.any(Number),
+        p95_ms: expect.any(Number),
+        max_ms: expect.any(Number),
+      },
+      llm_status: {
+        configured: expect.any(Boolean),
+        model: expect.any(String),
+        calls: expect.any(Number),
+        failures: expect.any(Number),
+      },
+    });
+
+    const prevThreshold = config.OVERLOAD_LAG_THRESHOLD_MS;
+    try {
+      config.OVERLOAD_LAG_THRESHOLD_MS = 250;
+      setEventLoopLagOverrideForTest(400);
+
+      const shedSupport = await app.inject({
+        method: 'POST',
+        url: '/api/support/ask',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: { question: 'Where is my order?' },
+      });
+      expect(shedSupport.statusCode).toBe(503);
+      expect(shedSupport.headers['retry-after']).toBe('2');
+      expect(shedSupport.json().error.code).toBe('OVERLOAD');
+
+      const shedAdmin = await app.inject({
+        method: 'GET',
+        url: '/api/admin/metrics',
+        headers: { authorization: `Bearer ${adminTok}` },
+      });
+      expect(shedAdmin.statusCode).toBe(503);
+      expect(shedAdmin.headers['retry-after']).toBe('2');
+      expect(shedAdmin.json().error.code).toBe('OVERLOAD');
+
+      // Core routes never return 503 OVERLOAD when lag exceeds threshold
+      const webhookRes = await app.inject({
+        method: 'POST',
+        url: '/api/payments/webhook',
+        headers: { 'content-type': 'application/json' },
+        payload: '{}',
+      });
+      expect(webhookRes.statusCode).toBe(401);
+
+      const healthRes = await app.inject({ method: 'GET', url: '/health' });
+      expect(healthRes.statusCode).toBe(200);
+    } finally {
+      setEventLoopLagOverrideForTest(null);
+      config.OVERLOAD_LAG_THRESHOLD_MS = prevThreshold;
+    }
   });
 });

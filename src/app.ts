@@ -9,8 +9,13 @@ import {
   ZodTypeProvider,
 } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { registerErrorHandlers } from './common/errors';
+import { AppError, registerErrorHandlers } from './common/errors';
 import { loggerOptions } from './common/logger';
+import {
+  getCurrentEventLoopLagMs,
+  startEventLoopMonitor,
+  stopEventLoopMonitor,
+} from './common/metrics';
 import { applyRateLimit } from './common/rateLimit';
 import { config } from './config';
 import { pool } from './db/pool';
@@ -26,9 +31,17 @@ import { supportRoutes } from './modules/support/support.routes';
 import { trackingRoutes } from './modules/tracking/tracking.routes';
 import { closeTrackingSubscribers, initTrackingHooks } from './modules/tracking/tracking.service';
 
+export function isNonCriticalSheddablePath(routeUrl: string): boolean {
+  const path = routeUrl.split('?')[0];
+  return path.startsWith('/api/support/') || path.startsWith('/api/admin/');
+}
+
 export async function buildApp(): Promise<FastifyInstance> {
+  startEventLoopMonitor();
+
   const app = Fastify({
     logger: loggerOptions,
+    disableRequestLogging: config.LOW_RESOURCE_MODE,
     bodyLimit: config.BODY_LIMIT_BYTES,
     trustProxy: true,
     forceCloseConnections: 'idle',
@@ -73,6 +86,24 @@ export async function buildApp(): Promise<FastifyInstance> {
 
     if (request.method === 'OPTIONS') {
       return reply.status(204).send();
+    }
+
+    // Graceful overload shedding for non-critical routes (/api/support/*, /api/admin/*)
+    // while never dropping core dispatch, webhook, offers, location, or order status flows.
+    if (config.OVERLOAD_LAG_THRESHOLD_MS > 0) {
+      const routeUrl = request.routeOptions?.url ?? request.url;
+      if (isNonCriticalSheddablePath(routeUrl)) {
+        const lagMs = getCurrentEventLoopLagMs();
+        if (lagMs > config.OVERLOAD_LAG_THRESHOLD_MS) {
+          reply.header('Retry-After', '2');
+          throw new AppError(
+            503,
+            'OVERLOAD',
+            'Server event loop overloaded; retry non-critical request shortly',
+            { lag_ms: lagMs, threshold_ms: config.OVERLOAD_LAG_THRESHOLD_MS }
+          );
+        }
+      }
     }
 
     await applyRateLimit(request, reply);
@@ -185,6 +216,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     await closeTrackingSubscribers();
   });
   app.addHook('onClose', async () => {
+    stopEventLoopMonitor();
     await closeTrackingSubscribers();
     await closeDispatchQueues();
   });

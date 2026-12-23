@@ -72,6 +72,10 @@ export async function readCachedRiderOffers(riderId: string): Promise<
     const cachedLng = parsedLng !== undefined && Number.isFinite(parsedLng) ? parsedLng : undefined;
 
     if (typeof cacheRaw === 'string') {
+      // Fast path for the ~95% empty-poll case: avoid allocating/parsing rider coords or offers array
+      if (cacheRaw === '[]') {
+        return { hit: true, offers: [] };
+      }
       const parsed = JSON.parse(cacheRaw) as unknown;
       if (Array.isArray(parsed)) {
         const nowMs = Date.now();

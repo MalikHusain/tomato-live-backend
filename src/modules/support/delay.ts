@@ -405,6 +405,7 @@ let delaySweeperTimer: NodeJS.Timeout | null = null;
 let inFlightDelaySweep: Promise<number> | null = null;
 
 export function startDelayClassifierWorker(): void {
+  const intervalMs = config.LOW_RESOURCE_MODE ? 120_000 : 30_000;
   if (!delaySweeperTimer) {
     delaySweeperTimer = setInterval(() => {
       if (inFlightDelaySweep) return;
@@ -416,7 +417,7 @@ export function startDelayClassifierWorker(): void {
         .finally(() => {
           inFlightDelaySweep = null;
         });
-    }, 30_000);
+    }, intervalMs);
     delaySweeperTimer.unref();
   }
 }

@@ -79,10 +79,28 @@ export async function findBatchCandidates(input: BatchCandidateInput): Promise<B
     [input.orderId]
   );
 
-  const rawRows = rowsRes.rows.filter((r) => !input.excludeIds.has(r.rider_id));
-  if (rawRows.length === 0) return [];
+  const prefiltered: Array<{ row: (typeof rowsRes.rows)[number]; dropGapKm: number }> = [];
+  for (const row of rowsRes.rows) {
+    if (input.excludeIds.has(row.rider_id)) continue;
+    const dropGapKm = haversineKm(
+      input.deliveryLat,
+      input.deliveryLng,
+      row.existing_drop_lat,
+      row.existing_drop_lng
+    );
+    if (dropGapKm > 1.0) continue;
+    if (row.existing_status === 'READY') {
+      const sameRestaurant = row.existing_rest_id === input.restaurantId;
+      const restDistKm = sameRestaurant
+        ? 0
+        : haversineKm(input.restLat, input.restLng, row.existing_rest_lat, row.existing_rest_lng);
+      if (!sameRestaurant && restDistKm > 0.15) continue;
+    }
+    prefiltered.push({ row, dropGapKm });
+  }
+  if (prefiltered.length === 0) return [];
 
-  // Determine nearest free rider distance for the +300m detour cap
+  // Determine nearest free rider distance for the +150m detour cap only when geometry matched
   let nearestFreeDistKm = Infinity;
   const nearRiders = await findNearestRiders({
     lat: input.restLat,
@@ -106,22 +124,13 @@ export async function findBatchCandidates(input: BatchCandidateInput): Promise<B
 
   // Batch lookup current rider coordinates from Redis GEO
   const geoPositions = await redis
-    .geopos(REDIS_KEYS.ridersGeo, ...rawRows.map((r) => r.rider_id))
+    .geopos(REDIS_KEYS.ridersGeo, ...prefiltered.map((p) => p.row.rider_id))
     .catch(() => [] as Array<[string, string] | null>);
 
   const candidates: Array<BatchCandidate & { scoreKm: number }> = [];
 
-  for (let i = 0; i < rawRows.length; i++) {
-    const row = rawRows[i];
-
-    // Drop proximity <= 1.0 km
-    const dropGapKm = haversineKm(
-      input.deliveryLat,
-      input.deliveryLng,
-      row.existing_drop_lat,
-      row.existing_drop_lng
-    );
-    if (dropGapKm > 1.0) continue;
+  for (let i = 0; i < prefiltered.length; i++) {
+    const { row, dropGapKm } = prefiltered[i];
 
     const geo = geoPositions[i];
     const riderLat = geo ? Number(geo[1]) : row.rider_db_lat;
@@ -141,13 +150,7 @@ export async function findBatchCandidates(input: BatchCandidateInput): Promise<B
       continue;
     }
 
-    if (row.existing_status === 'READY') {
-      const sameRestaurant = row.existing_rest_id === input.restaurantId;
-      const restDistKm = sameRestaurant
-        ? 0
-        : haversineKm(input.restLat, input.restLng, row.existing_rest_lat, row.existing_rest_lng);
-      if (!sameRestaurant && restDistKm > 0.15) continue;
-    } else {
+    if (row.existing_status === 'PICKED_UP') {
       // Already carrying existing order (PICKED_UP): new restaurant must be <= 150 m from rider
       if (riderToNewRestKm > 0.15) continue;
     }

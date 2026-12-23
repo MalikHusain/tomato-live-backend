@@ -109,6 +109,9 @@ export async function runStaleOrderCleanupOnce(
 
 export function startStaleOrderCleanupWorker(): void {
   if (staleCleanupTimer) return;
+  const intervalMs = config.LOW_RESOURCE_MODE
+    ? Math.max(config.STALE_CLEANUP_INTERVAL_MS, 120_000)
+    : config.STALE_CLEANUP_INTERVAL_MS;
   staleCleanupTimer = setInterval(() => {
     if (inFlightSweep) return;
     inFlightSweep = runStaleOrderCleanupOnce()
@@ -119,7 +122,7 @@ export function startStaleOrderCleanupWorker(): void {
       .finally(() => {
         inFlightSweep = null;
       });
-  }, config.STALE_CLEANUP_INTERVAL_MS);
+  }, intervalMs);
   staleCleanupTimer.unref();
 }
 

@@ -310,8 +310,9 @@ export async function sweepOfflineRiders(nowMs: number = Date.now()): Promise<st
         `SELECT DISTINCT rider_id FROM offers WHERE rider_id = ANY($1::uuid[]) AND status = 'pending'`,
         [claimedBatch]
       );
-      for (const row of withPendingRes.rows) {
-        await hooks.expireOffersForRider(row.rider_id);
+      for (let i = 0; i < withPendingRes.rows.length; i += 10) {
+        const chunk = withPendingRes.rows.slice(i, i + 10);
+        await Promise.all(chunk.map((row) => hooks.expireOffersForRider!(row.rider_id)));
       }
     }
 
@@ -327,12 +328,17 @@ export async function sweepOfflineRiders(nowMs: number = Date.now()): Promise<st
           { riderId: ord.rider_id, activeOrderId: ord.id },
           'Rider went offline while holding active order'
         );
-        await pool.query(
-          `INSERT INTO order_events (order_id, type, from_status, to_status, actor, payload)
-           VALUES ($1, 'RIDER_OFFLINE_WARNING', $2, $2, 'system:presence_sweeper', $3::jsonb)`,
-          [ord.id, ord.status, JSON.stringify({ rider_id: ord.rider_id })]
-        );
       }
+      await pool.query(
+        `INSERT INTO order_events (order_id, type, from_status, to_status, actor, payload)
+         SELECT o_id, 'RIDER_OFFLINE_WARNING', st, st, 'system:presence_sweeper', pay::jsonb
+         FROM unnest($1::uuid[], $2::text[], $3::text[]) AS t(o_id, st, pay)`,
+        [
+          activeOrdersRes.rows.map((o) => o.id),
+          activeOrdersRes.rows.map((o) => o.status),
+          activeOrdersRes.rows.map((o) => JSON.stringify({ rider_id: o.rider_id })),
+        ]
+      );
     }
 
     markedOffline.push(...claimedBatch);
@@ -555,6 +561,9 @@ let retentionTimer: NodeJS.Timeout | null = null;
 let inFlightOfflineSweep: Promise<string[]> | null = null;
 
 export function startRiderPresenceWorkers(): void {
+  const offlineIntervalMs = config.LOW_RESOURCE_MODE ? 10_000 : 5_000;
+  const historyIntervalMs = config.LOW_RESOURCE_MODE ? 15_000 : 5_000;
+
   if (!sweeperTimer) {
     sweeperTimer = setInterval(() => {
       if (inFlightOfflineSweep) return;
@@ -566,7 +575,7 @@ export function startRiderPresenceWorkers(): void {
         .finally(() => {
           inFlightOfflineSweep = null;
         });
-    }, 5_000);
+    }, offlineIntervalMs);
     sweeperTimer.unref();
   }
 
@@ -575,7 +584,7 @@ export function startRiderPresenceWorkers(): void {
       void flushLocationHistoryBatch().catch((err) =>
         logger.error({ err }, 'Error flushing rider location history')
       );
-    }, 5_000);
+    }, historyIntervalMs);
     historyTimer.unref();
   }
 

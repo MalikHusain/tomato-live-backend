@@ -156,6 +156,8 @@ function extractPrincipalKey(request: FastifyRequest, scope: 'principal' | 'ip')
     if (token) {
       try {
         const user = verifyToken(token);
+        // Share verified identity with downstream `authenticate` preHandler to avoid double verify
+        request.user = user;
         return `u:${user.id}`;
       } catch {
         // Invalid tokens still fall back to IP bucket and will be rejected 401 in preHandler
@@ -164,6 +166,43 @@ function extractPrincipalKey(request: FastifyRequest, scope: 'principal' | 'ip')
   }
 
   return `ip:${request.ip || 'unknown'}`;
+}
+
+// Single-process token bucket used in LOW_RESOURCE_MODE to eliminate per-request Redis EVAL RTT/CPU
+const LOCAL_BUCKET_MAX_ENTRIES = 4096;
+const localBuckets = new Map<string, { tokens: number; lastTs: number; expiresAt: number }>();
+
+function consumeLocalTokenBucket(
+  key: string,
+  policy: RateLimitPolicy,
+  nowMs: number
+): [number, number, number, number] {
+  let b = localBuckets.get(key);
+  if (!b || b.expiresAt <= nowMs) {
+    if (!b && localBuckets.size >= LOCAL_BUCKET_MAX_ENTRIES) {
+      const oldestKey = localBuckets.keys().next().value;
+      if (oldestKey !== undefined) localBuckets.delete(oldestKey);
+    }
+    b = { tokens: policy.capacity, lastTs: nowMs, expiresAt: nowMs + policy.ttlMs };
+    localBuckets.set(key, b);
+  } else {
+    const elapsed = Math.max(0, nowMs - b.lastTs);
+    b.tokens = Math.min(policy.capacity, b.tokens + elapsed * policy.refillPerMs);
+    b.lastTs = nowMs;
+    b.expiresAt = nowMs + policy.ttlMs;
+  }
+
+  let allowed = 0;
+  let retryMs = 0;
+  if (b.tokens >= 1) {
+    b.tokens -= 1;
+    allowed = 1;
+  } else {
+    retryMs = Math.ceil((1 - b.tokens) / policy.refillPerMs);
+  }
+  const remaining = Math.max(0, Math.floor(b.tokens));
+  const fullMs = Math.ceil(Math.max(0, policy.capacity - b.tokens) / policy.refillPerMs);
+  return [allowed, remaining, retryMs, fullMs];
 }
 
 export async function applyRateLimit(
@@ -180,28 +219,40 @@ export async function applyRateLimit(
   const redisKey = `rl:${policy.name}:${principal}`;
   const nowMs = Date.now();
 
-  let result: unknown;
-  try {
-    // Atomic single-round-trip Lua token bucket; fail-open if Redis is unavailable
-    result = await redis.eval(
-      TOKEN_BUCKET_LUA,
-      1,
-      redisKey,
-      String(policy.capacity),
-      String(policy.refillPerMs),
-      String(nowMs),
-      String(policy.ttlMs)
-    );
-  } catch (err) {
-    logger.warn({ err, bucket: policy.name }, 'Rate limiter Redis unavailable; failing open');
-    return;
+  let tuple: [number, number, number, number];
+  if (config.LOW_RESOURCE_MODE) {
+    tuple = consumeLocalTokenBucket(redisKey, policy, nowMs);
+  } else {
+    let result: unknown;
+    try {
+      // Atomic single-round-trip Lua token bucket; fail-open if Redis is unavailable
+      result = await redis.eval(
+        TOKEN_BUCKET_LUA,
+        1,
+        redisKey,
+        String(policy.capacity),
+        String(policy.refillPerMs),
+        String(nowMs),
+        String(policy.ttlMs)
+      );
+    } catch (err) {
+      logger.warn({ err, bucket: policy.name }, 'Rate limiter Redis unavailable; failing open');
+      return;
+    }
+
+    const raw = Array.isArray(result) ? result : [1, policy.capacity - 1, 0, 0];
+    tuple = [
+      Number(raw[0]),
+      Number(raw[1]) || 0,
+      Number(raw[2]) || 0,
+      Number(raw[3]) || 0,
+    ];
   }
 
-  const tuple = Array.isArray(result) ? result : [1, policy.capacity - 1, 0, 0];
-  const allowed = Number(tuple[0]) === 1;
-  const remaining = Math.max(0, Number(tuple[1]) || 0);
-  const retryMs = Math.max(0, Number(tuple[2]) || 0);
-  const fullMs = Math.max(0, Number(tuple[3]) || 0);
+  const allowed = tuple[0] === 1;
+  const remaining = Math.max(0, tuple[1]);
+  const retryMs = Math.max(0, tuple[2]);
+  const fullMs = Math.max(0, tuple[3]);
   const resetEpochSec = Math.ceil((nowMs + (allowed ? fullMs : retryMs)) / 1000);
 
   reply.header('X-RateLimit-Limit', String(policy.capacity));

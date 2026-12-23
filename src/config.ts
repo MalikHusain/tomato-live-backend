@@ -39,11 +39,13 @@ const envSchema = z
     PORT: z.coerce.number().int().positive().default(3000),
     HOST: z.string().default('0.0.0.0'),
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-    LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+    LOW_RESOURCE_MODE: boolFlag,
+    LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).optional(),
     ROLE: z.enum(['all', 'api', 'worker']).default('all'),
 
     DATABASE_URL: z.string().min(1).default('postgres://tomato:tomato@localhost:5432/tomato_live'),
-    PG_POOL_MAX: z.coerce.number().int().min(2).max(100).default(8),
+    PG_POOL_MAX: z.coerce.number().int().min(2).max(100).optional(),
+    OVERLOAD_LAG_THRESHOLD_MS: z.coerce.number().nonnegative().optional(),
     REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
     BULLMQ_PREFIX: z.string().min(1).default('tomato'),
     REDIS_STREAM_MAXLEN: z.coerce.number().int().min(10).max(1000).default(50),
@@ -62,7 +64,7 @@ const envSchema = z
 
     OFFER_TTL_SECONDS: z.coerce.number().positive().default(30),
     OFFLINE_AFTER_SECONDS: z.coerce.number().positive().default(60),
-    DISPATCH_CONCURRENCY: z.coerce.number().int().positive().default(10),
+    DISPATCH_CONCURRENCY: z.coerce.number().int().positive().optional(),
     DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
     DISPATCH_EXCLUSION_COOLDOWN_SECONDS: z.coerce.number().nonnegative().default(5),
 
@@ -121,6 +123,11 @@ const envSchema = z
   })
   .transform((data) => ({
     ...data,
+    LOG_LEVEL: data.LOG_LEVEL ?? (data.LOW_RESOURCE_MODE ? 'warn' : 'info'),
+    PG_POOL_MAX: data.PG_POOL_MAX ?? (data.LOW_RESOURCE_MODE ? 5 : 8),
+    DISPATCH_CONCURRENCY: data.DISPATCH_CONCURRENCY ?? (data.LOW_RESOURCE_MODE ? 4 : 10),
+    OVERLOAD_LAG_THRESHOLD_MS:
+      data.OVERLOAD_LAG_THRESHOLD_MS ?? (data.LOW_RESOURCE_MODE ? 250 : 500),
     JWT_SECRET: data.JWT_SECRET ?? DEV_DEFAULT_JWT_SECRET,
     WEBHOOK_SECRET:
       data.WEBHOOK_SECRET && data.WEBHOOK_SECRET.trim().length > 0
