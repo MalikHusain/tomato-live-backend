@@ -148,3 +148,19 @@ Without version guarding, a slow cache-miss reader could query Postgres *before*
 
 ### 42. What happens on stale reads, TTL expiry, or a Redis `FLUSHALL` / outage?
 On every cache hit, `readCachedRiderOffers()` filters out entries with `Date.parse(expires_at) <= Date.now()` and refreshes `distance_km` from the rider's latest `rider:<id>` ping, so expired offers disappear immediately without waiting for the 2 s expiry sweeper; a 15 s TTL provides a bounded self-heal window. If Redis is flushed (`FLUSHALL`) or errors, both reads and invalidations fail open to Postgres cleanly and repopulate Redis on the next miss.
+
+---
+
+### Production Infrastructure Questions (Azure VM)
+
+### 43. Why Azure VM and not serverless/PaaS?
+Tomato Live depends on continuously running BullMQ dispatch/expiry workers, 2 s / 3 s / 5 s sweepers, batched GPS history flushes, and long-lived SSE connections (`GET /api/orders/:id/track`), plus real CPU headroom for 100 concurrent riders polling/pinging alongside Postgres and Redis. Serverless/free-tier PaaS hosts sleep on idle (breaking SSE/sweepers), bill or cap tiny Redis instances, and introduce cross-network latency; an always-on 2 vCPU Azure VM keeps every component in one private sub-millisecond network with Caddy auto-HTTPS.
+
+### 44. What did profiling find when the app was CPU-starved?
+CPU profiling (`node --cpu-prof`) on a fractional-CPU container uncovered three dominant hotspots that now benefit even the Azure VM: (1) `jsonwebtoken` calling `createPublicKey()` on every request (`~18.9 s` self-time) — fixed with cached `crypto.KeyObject` HMAC verification/signing and a bounded token cache in `src/common/auth.ts`; (2) 100 riders polling `GET /api/riders/:id/offers` hitting Postgres repeatedly — fixed with `src/common/offersCache.ts` (`[]` fast-path + Lua CAS); and (3) capacity-freed wakeups waking too many `READY` orders per freed slot — bounded in `dispatch.service.ts`.
+
+### 45. What happens if the VM restarts?
+All four containers (`postgres`, `redis`, `app`, `caddy`) run with `restart: always`. Postgres (`pgdata`), Redis (`redisdata`, AOF), and Caddy certificates (`caddy_data`) persist on Docker volumes; `runMigrations()` uses `pg_advisory_lock` so schema boot is idempotent, `sweepUnassignedReadyOrders()` and `sweepExpiredOffers()` resume any pending work from Postgres within 2–3 s, and `rehydrateOnlineRidersFromPostgres()` / rider 5 s pings restore Redis GEO and active order sets cleanly.
+
+### 46. How would you scale beyond one VM?
+Deploy stateless API containers (`ROLE=api`) behind a load balancer and scale worker containers (`ROLE=worker`) separately against managed Postgres (with PgBouncer + read replica for admin/delay analytics) and Redis Cluster sharded by city/geohash (`riders:geo:<city>`). Multi-instance SSE already works out of the box via ref-counted Redis pub/sub (`order:events:<orderId>` in `src/modules/tracking/tracking.service.ts`).

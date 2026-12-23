@@ -5,31 +5,33 @@
 > An async BullMQ dispatch worker offers READY orders to the nearest rider (Redis GEO) with 30 s offers, made race-safe by row locks, a partial unique index and atomic capacity reservation.
 > SSE live tracking with a continuously updated ETA, a tool-calling AI support agent grounded in real order data, tests, a 100-rider simulator, rate limiting and batching/surge bonuses.
 
-**Live URL**: `https://<LIVE_HOST>` *(update after VPS deployment)*  
-**Interactive OpenAPI Docs**: `https://<LIVE_HOST>/docs` (JSON spec at `/docs/json`)  
-**Docs & Reports**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) · [docs/simulation-report.md](docs/simulation-report.md) · [docs/perf-profile.md](docs/perf-profile.md) · [deploy/README-VPS.md](deploy/README-VPS.md) · [deploy/README-RENDER.md](deploy/README-RENDER.md)
+**Live URL**: [https://172.198.76.251.sslip.io](https://172.198.76.251.sslip.io)  
+**Health Check**: [https://172.198.76.251.sslip.io/health](https://172.198.76.251.sslip.io/health) · **OpenAPI Docs**: [https://172.198.76.251.sslip.io/docs](https://172.198.76.251.sslip.io/docs) (`/docs/json`)  
+**Docs & Reports**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) · [docs/simulation-report-live.md](docs/simulation-report-live.md) · [docs/simulation-report.md](docs/simulation-report.md) · [docs/perf-profile.md](docs/perf-profile.md) · [deploy/README-VPS.md](deploy/README-VPS.md)
 
 ### How Graders Can Test
 ```bash
-export LIVE_BASE="https://<LIVE_HOST>"
+export LIVE_BASE="https://172.198.76.251.sslip.io"
 
-# 1. Automated full checks (smoke, contract compatibility, 100-rider/300-order simulator)
+# 1. Automated full checks (smoke, contract compatibility, 100-rider/300-order simulator, live Gemini)
 bash deploy/post-deploy-check.sh "$LIVE_BASE"
 bash deploy/live-ai-check.sh "$LIVE_BASE"
 
-# 2. Inspect OpenAPI docs & seed test actors
-curl -fsS "$LIVE_BASE/docs/json" | head -c 300
+# 2. Seed test actors (riders online in Redis GEO, 1 restaurant, 1 customer)
 ACTORS=$(curl -fsS -X POST "$LIVE_BASE/api/eval/actors" -H "Content-Type: application/json" \
   -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}')
 
-# 3. Sign & send a payment webhook (X-Signature: t=<unix>,v1=<HMAC-SHA256>)
+# 3. Sign & send a payment webhook (X-Signature: t=<unix>,v1=<HMAC-SHA256>, secret: whsec_aiopen_r2_test)
 TS=$(date +%s)
 WH_BODY='{"id":"evt_grader_1","type":"payment.succeeded","data":{"order_id":"<ORDER_UUID>","amount":360}}'
 SIG=$(printf '%s' "${TS}.${WH_BODY}" | openssl dgst -sha256 -hmac "whsec_aiopen_r2_test" -hex | sed 's/^.* //')
 curl -sS -X POST "$LIVE_BASE/api/payments/webhook" -H "Content-Type: application/json" -H "X-Signature: t=${TS},v1=${SIG}" -d "$WH_BODY"
 
-# 4. Watch live SSE order tracking
-curl -N -H "Authorization: Bearer <CUSTOMER_OR_RIDER_JWT>" "$LIVE_BASE/api/orders/<ORDER_UUID>/track"
+# 4. Poll pending unexpired offers for a rider
+curl -fsS -H "Authorization: Bearer <RIDER_JWT>" "$LIVE_BASE/api/riders/<RIDER_UUID>/offers"
+
+# 5. Watch live SSE order tracking (supports ?token= for browser EventSource as well as Bearer)
+curl -N "$LIVE_BASE/api/orders/<ORDER_UUID>/track?token=<CUSTOMER_OR_RIDER_JWT>"
 ```
 
 > **Grader Operational Notes**:
@@ -49,8 +51,7 @@ curl -N -H "Authorization: Bearer <CUSTOMER_OR_RIDER_JWT>" "$LIVE_BASE/api/order
 8. [Live SSE Tracking Contract (`GET /api/orders/:id/track`)](#live-sse-tracking-contract-get-apiordersidtrack)
 9. [AI Support & Delay Classification (`POST /api/support/ask`)](#ai-support--delay-classification-post-apisupportask)
 10. [Running Tests, Smoke Test, and Concurrency Simulator](#running-tests-smoke-test-and-concurrency-simulator)
-11. [Deployment Guide (Always-On VPS + Caddy Auto-HTTPS)](#deployment-guide-always-on-vps--caddy-auto-https)
-12. [Deploy on Render Free Tier (Neon Postgres + Render Key Value)](#deploy-on-render-free-tier-neon-postgres--render-key-value)
+11. [Deployment (Azure Student VM + Docker Compose + Caddy)](#deployment-azure-student-vm--docker-compose--caddy)
 
 ---
 
@@ -102,8 +103,8 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `LOG_LEVEL` | `info` | Pino log level (`fatal`..`silent`) |
 | `ROLE` | `all` | Process role: `all`, `api`, or `worker` |
 | `DOMAIN` | `:80` | Caddy site address (set to `<ip>.sslip.io` or domain for auto HTTPS) |
-| `DATABASE_URL` | `postgres://tomato:tomato@localhost:5432/tomato_live` | PostgreSQL connection URL (supports `?sslmode=require` for Neon) |
-| `PG_POOL_MAX` | `8` | Max PostgreSQL pool connections (`8` fits Neon free-tier limits cleanly) |
+| `DATABASE_URL` | `postgres://tomato:tomato@localhost:5432/tomato_live` | PostgreSQL connection URL (supports `?sslmode=require\|verify-full` for remote TLS DBs) |
+| `PG_POOL_MAX` | `8` | Max PostgreSQL pool connections |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection URL (supports `redis://` and `rediss://` TLS) |
 | `BULLMQ_PREFIX` | `tomato` | Redis key prefix for BullMQ queues |
 | `REDIS_STREAM_MAXLEN` | `50` | Max retained events per order SSE replay stream (`order:stream:<id>`) |
@@ -121,7 +122,7 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `DISPATCH_CONCURRENCY` | `10` | BullMQ worker concurrency for dispatch and expiry workers |
 | `DISPATCH_RADIUS_KM` | `5` | Initial `GEOSEARCH` radius around restaurant (expands to 8 km and 10 km) |
 | `DISPATCH_EXCLUSION_COOLDOWN_SECONDS` | `5` | Cooldown before clearing offer exclusions when all nearby riders declined/timed out |
-| `LOW_RESOURCE_MODE` | `false` | Low-resource profile for free-tier hosts (`warn` logging, disables per-request logs, slower periodic sweepers, in-process token buckets, `PG_POOL_MAX=5`, `DISPATCH_CONCURRENCY=4`) |
+| `LOW_RESOURCE_MODE` | `false` | Optional mode for tiny hosts (`warn` logging, slower periodic sweepers, in-process rate buckets, smaller PG/BullMQ concurrency); **off in production** |
 | `OVERLOAD_LAG_THRESHOLD_MS` | `500` (`250` in low-resource) | Event-loop lag ceiling above which non-critical `/api/support/*` & `/api/admin/*` routes return `503 OVERLOAD` (`Retry-After: 2`); `0` disables |
 | `LLM_API_KEY` | `""` | Optional Gemini API key; when empty/failing, deterministic fallback handles support queries |
 | `LLM_MODEL` | `gemini-2.5-flash` | Gemini model ID for REST `generateContent` tool calling (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.5-pro`, `gemini-2.0-flash`) |
@@ -439,6 +440,14 @@ bash scripts/contract-check.sh https://<YOUR_LIVE_HOST>
 npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 --orders 300 --minutes 2 --webhook-secret whsec_aiopen_r2_test --bonus-check
 ```
 
+### Live Azure VM Verification (`docs/simulation-report-live.md`, `https://172.198.76.251.sslip.io`)
+- **All live verification scripts passed**: `smoke.sh` PASS, `contract-check.sh` PASS, `live-ai-check.sh` PASS (**`source: llm`**, grounded Gemini answer).
+- **Live Grader-Shape Simulator (`--shape grader --riders 100 --orders 300 --minutes 2 --bonus-check`)**: **PASS**
+  - **Orders placed & delivered**: `300 / 300`
+  - **Safety & rate-limit invariants**: `0` double assignments, `0` capacity breaches, `0` unexpected `429`s
+  - **Late accept enforcement**: `47 / 47` stale accept attempts rejected (`409 OFFER_EXPIRED`)
+  - **READY → assigned latency (non-ignored orders)**: **`p50 = 591 ms`**, **`p95 = 1007 ms`**
+
 ### Local 100-Rider / 300-Order Simulation Result (`docs/simulation-report.md`, `--shape grader`, Run `b42546b2`)
 - **Result (Bonuses ON)**: **PASS** (`300 / 300` orders delivered in `117.9 s`, throughput `152.7 orders/min`; 1 restaurant, 2 customers, 100 riders)
 - **Result (All Bonus Flags OFF, Run `86e29817`)**: **PASS** (`300 / 300` orders delivered in `120.1 s`, throughput `149.9 orders/min`, `0` batched, `0` surge, `0` violations)
@@ -452,71 +461,32 @@ npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 
 
 ---
 
-## Deployment Guide (Always-On VPS + Caddy Auto-HTTPS)
+## Deployment (Azure Student VM + Docker Compose + Caddy)
 
-1. **Provision a small always-on Ubuntu 22.04/24.04 VPS** (e.g. 2 vCPU / 2–4 GB RAM) and open ports `22`, `80`, `443` in firewall/security groups. Avoid sleep-on-idle free tiers or metered Redis hosts.
-2. **Install Docker & Docker Compose plugin**:
-   ```bash
-   curl -fsSL https://get.docker.com | sh
-   sudo usermod -aG docker $USER && newgrp docker
-   ```
-3. **Clone the repo & configure `.env`**:
-   ```bash
-   git clone <YOUR_REPO_URL> tomato-live && cd tomato-live
-   cp .env.example .env
-   ```
-   Pick a hostname: either point an `A` record to your VPS public IP or use a free automatic DNS hostname like `<YOUR_VPS_IP>.sslip.io` (e.g., `203.0.113.10.sslip.io`) so Caddy can issue Let's Encrypt TLS certificates automatically.
-   Edit `.env`:
-   ```env
-   NODE_ENV=production
-   DOMAIN=203.0.113.10.sslip.io
-   JWT_SECRET=<paste output of: openssl rand -hex 32>
-   WEBHOOK_SECRET=whsec_aiopen_r2_test
-   EVAL_ENABLED=true
-   LLM_API_KEY=<optional Gemini key>
-   ```
-4. **Boot the production stack**:
+The live instance runs at **[https://172.198.76.251.sslip.io](https://172.198.76.251.sslip.io)** on an always-on **Azure for Students** Ubuntu 24.04 VM (`India South Central`, `Standard_B2als_v2` — 2 vCPU / 4 GB RAM, Static Standard public IP) hosting Docker Compose services (`caddy`, `app`, `postgres:16-alpine`, `redis:7-alpine`) on one private Docker network.
+
+- **Why this architecture**: Background BullMQ workers, 2 s / 3 s / 5 s sweepers, and long-lived SSE tracking streams stay continuously warm without cold starts or idle spin-down, while Postgres and Redis run locally on the same host with sub-millisecond loopback RTTs and banked B-series CPU credits for bursts.
+- **Deployment notes**: An earlier attempt on a free tiny PaaS instance was CPU-starved under the 100-rider/300-order load (profiling led to the JWT `KeyObject` verification/signing cache, the Redis rider offers cache, and the sweeper wake-up batching fixes), so the project runs on a dedicated 2 vCPU VM. Optional `LOW_RESOURCE_MODE` (`false` by default) remains available in config for ultra-small hosts and is **not** used on the live deployment.
+
+### Step-by-Step Setup & Operations (`deploy/README-VPS.md`)
+1. **Provision VM**: Azure `Standard_B2als_v2` (Ubuntu 24.04 LTS, Static Standard Public IP), open inbound ports `22`, `80`, `443` in NSG + UFW, add 2 GB swap and `fail2ban` (see [deploy/README-VPS.md](deploy/README-VPS.md)).
+2. **Install Docker & Log Rotation**: Install Docker + Compose plugin and copy `deploy/daemon.json` to `/etc/docker/daemon.json` (`20m` × 5 files).
+3. **Configure `.env`**: Copy `.env.example` to `.env`, set `NODE_ENV=production`, `DOMAIN=172.198.76.251.sslip.io`, `JWT_SECRET=$(openssl rand -hex 32)`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`, `EVAL_ENABLED=true`, and `LLM_API_KEY`.
+4. **Boot & Verify**:
    ```bash
    docker compose up -d --build
-   docker compose logs -f app caddy
+   bash scripts/smoke.sh https://172.198.76.251.sslip.io
    ```
-5. **Verify live deployment**:
-   ```bash
-   bash scripts/smoke.sh https://203.0.113.10.sslip.io
-   npm run simulate -- --base https://203.0.113.10.sslip.io --riders 100 --orders 300 --minutes 2 --report-out docs/simulation-report.md
-   ```
-6. **Operations (logs, update, restart, backups, pre-submission reset)**:
-   - Logs: `docker compose logs -f --tail=200 app`
-   - Update & zero-guess deploy: `git pull && docker compose up -d --build`
-   - Restart: `docker compose restart app`
-   - Clean pre-submission reset (wipes Postgres, Redis, and Caddy volumes cleanly and rebuilds):
+5. **Operations (update, logs, safe reset, backups)**:
+   - Update & redeploy: `git pull && docker compose up -d --build`
+   - Logs: `docker compose logs -f --tail=200 app caddy`
+   - Safe data-only reset (wipes ONLY Postgres/Redis volumes and **preserves Caddy TLS certificates**):
      ```bash
      bash scripts/reset-live.sh
      ```
-   - Background stale-order sweeper (`staleCleanup.ts`) runs every 60 s (`FOR UPDATE SKIP LOCKED`, bounded batch of 100/tick) and cancels stuck unassigned `READY` (`STALE_READY_MINUTES=15`), unpaid `PLACED` (`STALE_UNPAID_MINUTES=30`), and timed-out `ACCEPTED` (`STALE_ACCEPTED_MINUTES=60`) orders through the standard state machine.
+     *(Never run `docker compose down -v` on the live VM—it deletes `caddy_data` and risks Let's Encrypt rate limits.)*
    - Postgres backup:
      ```bash
-     docker compose exec -T postgres pg_dump -U tomato tomato_live > backup_$(date +%F).sql
+     docker compose exec -T postgres pg_dump -U tomato tomato_live > "backup_$(date +%F).sql"
      ```
-7. **Keep-It-Up Until 31 Jan Checklist**:
-   - Confirm `restart: always` on all 4 services in `docker-compose.yml` (`postgres`, `redis`, `app`, `caddy`).
-   - Verify Docker log rotation is configured (`/etc/docker/daemon.json` with `max-size: "20m"`, `max-file: "5"`) and monitor disk (`df -h`) so Postgres WAL / logs never fill disk.
-   - Verify Redis runs `--appendonly yes --maxmemory-policy noeviction` (prevents BullMQ eviction errors).
-   - Add an external free HTTP ping check (e.g. UptimeRobot) on `https://<DOMAIN>/health` every 5 minutes.
-
----
-
-## Deploy on Render Free Tier (Neon Postgres + Render Key Value)
-
-Tomato Live also supports zero-cost evaluation hosting via [render.yaml](render.yaml) and [deploy/README-RENDER.md](deploy/README-RENDER.md) without breaking the VPS `docker-compose.yml` + Caddy deployment:
-
-1. **Neon PostgreSQL (free)**: Use the **direct** connection string with `?sslmode=require` (keeps migration `pg_advisory_lock` working). `PG_POOL_MAX` defaults to `8`, idle sockets close cleanly without crashing, and startup retries transient Neon scale-to-zero cold-start errors with exponential backoff (`connectWithRetry()`).
-2. **Render Key Value / Redis (free 25 MB)**: Supports both `redis://` and `rediss://` TLS (`maxRetriesPerRequest: null`), caps BullMQ `removeOnFail` (`25`) / event streams (`100`), caps per-order SSE replay streams (`MAXLEN ~ 50`, `2 h` TTL) and `riders:history_queue` (`LTRIM` max `2000`), logs `maxmemory-policy` at boot (warning if not `noeviction`), and self-heals GEO/lastseen/active orders + offers cache from PostgreSQL after key eviction or restart.
-3. **Render Docker Web Service (`plan: free`)**: Binds `0.0.0.0:$PORT` (injected by Render, default `3000`), emits direct SSE anti-buffering headers without Caddy (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`), and sets `NODE_OPTIONS=--max-old-space-size=300` (measured **`110–113 MB` avg / `117 MB` peak process RSS** and **`~90.4 MiB` peak container memory** during the 100-rider/300-order simulation, safely inside the `512 MB` container ceiling).
-4. **Keep-warm**: Add an UptimeRobot HTTP check on `https://<service>.onrender.com/health` every 5 minutes.
-
-### Known Limits & Measured Capacity on Free Tiers (`LOW_RESOURCE_MODE=true`)
-- **Idle spin-down & SSE drops**: Render's free Web Service sleeps after ~15 minutes without inbound HTTP traffic (cold wake takes ~20–50 s) and terminates long-lived SSE connections on sleep/restart. UptimeRobot every 5 min mitigates idle sleep (within monthly free instance hours), while reconnects use `Last-Event-ID`.
-- **Neon cold-start latency & connection cap**: Neon's free tier scales compute to zero after 5 minutes of inactivity (~1–3 s wake latency on the first query) and enforces strict concurrent connection limits (`PG_POOL_MAX=5` with `LOW_RESOURCE_MODE=true` keeps headroom).
-- **25 MB volatile Redis**: Render Key Value free tier provides 25 MB RAM with no disk persistence and may evict keys if overloaded or restarted. PostgreSQL remains authoritative for all orders, offers, capacity slots, and rider online flags; active riders automatically re-populate Redis GEO/state on their next 5 s ping.
-- **CPU throttling & graceful overload guard**: Under `--cpus 0.25 --memory 512m`, `eval/actors` finishes in `328 ms` (`n=100`) / `763 ms` (`n=500`), container memory peaks at `~67 MiB`, and the 100-rider/300-order run completes `293/300` orders with `0` HTTP 5xx and `0` invariant violations. At extreme `--cpus 0.1 --memory 512m`, `eval/actors` still passes in `1.56 s` (`n=100`) / `2.40 s` (`n=500`), while 100 concurrent riders polling `/offers` saturate 1/10th CPU, queuing `pg_pool` until `HTTP 500` connection timeouts occur and `event_loop_lag` reaches `2.2 s`; the overload guard cleanly sheds non-critical `/api/admin/*` and `/api/support/*` routes (`503 OVERLOAD`, `Retry-After: 2`) while never shedding webhooks, location pings, offers, or order status transitions.
+   - Always-on guardrails: `restart: always` on all containers, Redis `--appendonly yes --maxmemory-policy noeviction`, UptimeRobot ping on `/health` every 5 min, and Azure budget alerts.

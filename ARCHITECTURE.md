@@ -169,14 +169,30 @@ sequenceDiagram
 
 ## 9. Failure Modes & 10x Scale Plan
 
-### Failure Modes
+### Failure Modes & Recovery
 - **Redis restart**: BullMQ jobs are ephemeral, while `orders` (`READY` + `rider_id IS NULL`) and `offers` persist in Postgres. On recovery, `sweepUnassignedReadyOrders()` (3 s) and `sweepExpiredOffers()` (2 s) repair dispatch state automatically; riders repopulate `riders:geo` on their next 5 s ping. Redis runs `--appendonly yes --maxmemory-policy noeviction` so queues never drop keys under memory pressure.
 - **Worker crash mid-transaction**: Postgres transaction rolls back uncommitted `reserved_slots` increments and `offers` inserts; the BullMQ stall detector or 3 s ready sweeper retries cleanly.
 - **Duplicate queue delivery**: Dispatch and expiry handlers lock `orders` / `offers` `FOR UPDATE` and exit cleanly when state has already moved.
 - **Graceful shutdown (`SIGTERM`/`SIGINT`)**: Stops HTTP + closes SSE streams first (`app.close()`), drains BullMQ workers & stops sweepers (`stopDispatchWorkers()`, `stopDelayClassifierWorker()`), drains remaining buffered GPS pings to Postgres (`stopRiderPresenceWorkers()`), then closes Redis and Postgres pools.
 
+### Deployment Topology (Azure Student VM)
+```text
+Azure NSG (22, 80, 443) -> Ubuntu 24.04 LTS (Standard_B2als_v2: 2 vCPU, 4 GB RAM + 2 GB swap)
+  ├── Docker log rotation (/etc/docker/daemon.json: json-file 20m × 5)
+  ├── caddy (ports 80/443, automatic Let's Encrypt TLS for 172.198.76.251.sslip.io)
+  │     └── Volumes: caddy_data, caddy_config (preserved across scripts/reset-live.sh)
+  ├── app (Node 20, ROLE=all, --max-old-space-size=1024, restart: always)
+  ├── postgres:16-alpine (127.0.0.1:5433 loopback only, volume pgdata, restart: always)
+  └── redis:7-alpine (127.0.0.1:6380 loopback only, appendonly yes, noeviction, volume redisdata)
+```
+
+### Capacity and Limits
+- **Burstable `B`-series CPU credits**: `Standard_B2als_v2` accrues CPU credits during steady/idle traffic and spends banked credits to burst up to 2 full vCPUs under 100-rider/300-order simulations (`591 ms` non-ignored p50); sustained high baseline load would eventually drain credits down to baseline CPU.
+- **Single-VM blast radius**: All 4 containers co-locate on one host (eliminating cross-network DB/Redis hops, but sharing VM RAM/disk/CPU). UptimeRobot `/health` monitoring, `pg_dump` backups, and `fail2ban` protect single-host availability.
+- **Horizontal scale-out path**: Split `ROLE=api` and `ROLE=worker` containers across multiple hosts behind managed PostgreSQL + PgBouncer and managed Redis/Cluster; Redis pub/sub (`order:events:<id>`) already bridges SSE across multiple API replicas.
+
 ### 10x Scale Plan (500,000 orders/day, ~50,000 riders)
-1. Split API (`ROLE=api`) and dispatch workers (`ROLE=worker`) across separate stateless replicas behind Caddy/Nginx.
+1. Split API (`ROLE=api`) and dispatch workers (`ROLE=worker`) across separate stateless replicas behind a load balancer.
 2. Shard Redis location keys by `city_id` / coarse geohash (`riders:geo:<city>`, `riders:lastseen:<city>`) across a Redis Cluster so single-shard GEO writes stay ~1,000–2,000/sec.
 3. Add PgBouncer transaction pooling in front of Postgres, move analytics/delay reads to a read replica, and partition `order_events` and `rider_location_history` by week.
 
