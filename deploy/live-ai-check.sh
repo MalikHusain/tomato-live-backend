@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Verifies POST /api/support/ask on a running/deployed URL (including live Gemini LLM vs fallback).
-# Usage: bash deploy/live-ai-check.sh <BASE_URL> [--admin-token <TOKEN>]
+# Usage: bash deploy/live-ai-check.sh https://172.198.76.251.sslip.io [--admin-token <TOKEN>]
 
 BASE_URL="${1:-}"
 shift || true
@@ -15,7 +15,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$BASE_URL" ]; then
-  echo "Usage: deploy/live-ai-check.sh <BASE_URL> [--admin-token <TOKEN>]" >&2
+  echo "Usage: deploy/live-ai-check.sh <BASE_URL> [--admin-token <TOKEN>]   (e.g. https://172.198.76.251.sslip.io)" >&2
   exit 1
 fi
 BASE_URL="${BASE_URL%/}"

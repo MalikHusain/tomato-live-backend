@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Post-deployment verification runner:
-#   1) bash deploy/post-deploy-check.sh https://<LIVE_HOST>
-#   2) bash deploy/post-deploy-check.sh --watch-stats [csv_path]   (run on VPS while load runs elsewhere)
+#   1) bash deploy/post-deploy-check.sh https://172.198.76.251.sslip.io
+#   2) bash deploy/post-deploy-check.sh --watch-stats [csv_path]   (run on Azure VM while load runs elsewhere)
 
 if [ "${1:-}" = "--watch-stats" ]; then
   CSV_OUT="${2:-docker-stats-$(date +%Y%m%d_%H%M%S).csv}"
@@ -19,7 +19,7 @@ fi
 
 BASE_URL="${1:-}"
 if [ -z "$BASE_URL" ]; then
-  echo "Usage: deploy/post-deploy-check.sh <BASE_URL>" >&2
+  echo "Usage: deploy/post-deploy-check.sh <BASE_URL>   (e.g. https://172.198.76.251.sslip.io)" >&2
   echo "       deploy/post-deploy-check.sh --watch-stats [csv_path]" >&2
   exit 1
 fi
