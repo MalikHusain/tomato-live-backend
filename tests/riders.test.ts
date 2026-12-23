@@ -401,4 +401,110 @@ describe('Phase 4: Rider Location Store & Presence', () => {
       config.OFFLINE_AFTER_SECONDS = prevOfflineSec;
     }
   });
+
+  it('self-heals GEO, lastseen, active_orders, and DB-stale offline sweep after Redis FLUSHALL', async () => {
+    const prevOfflineSec = config.OFFLINE_AFTER_SECONDS;
+    const prevHistMax = config.REDIS_HISTORY_MAXLEN;
+    config.OFFLINE_AFTER_SECONDS = 30;
+    config.REDIS_HISTORY_MAXLEN = 5;
+
+    const orderId = crypto.randomUUID();
+    try {
+      const seedRes = await app.inject({
+        method: 'POST',
+        url: '/api/eval/actors',
+        payload: { riders: 2, restaurants: 1, customers: 1 },
+      });
+      expect(seedRes.statusCode).toBe(200);
+      const { riders, restaurants, customers } = seedRes.json();
+      const activeRider = riders[0];
+      const staleRider = riders[1];
+
+      // Mark staleRider old in Postgres so DB fallback sweeps it even without Redis lastseen
+      await pool.query(
+        `UPDATE riders SET last_seen_at = now() - interval '120 seconds' WHERE user_id = $1`,
+        [staleRider.id]
+      );
+
+      // Give activeRider a live PICKED_UP order
+      await pool.query(
+        `INSERT INTO orders (id, customer_id, restaurant_id, rider_id, items, total, delivery_fee, surge_multiplier, delivery_lat, delivery_lng, status, payment_status)
+         VALUES ($1, $2, $3, $4, '[]'::jsonb, 150, 25, 1.0, 12.97, 77.59, 'PICKED_UP', 'paid')`,
+        [orderId, customers[0].id, restaurants[0].id, activeRider.id]
+      );
+
+      // Wipe Redis completely mid-run
+      await redis.flushall();
+
+      // Sweep detects empty Redis & heals: staleRider goes offline in DB, activeRider returns to GEO
+      const swept = await sweepOfflineRiders();
+      expect(swept).toContain(staleRider.id);
+
+      const staleDb = await pool.query(`SELECT is_online FROM riders WHERE user_id = $1`, [
+        staleRider.id,
+      ]);
+      expect(staleDb.rows[0].is_online).toBe(false);
+      expect((await redis.geopos(REDIS_KEYS.ridersGeo, activeRider.id))[0]).not.toBeNull();
+
+      // Next ping from activeRider heals rider:<id>:active_orders and caps history list length
+      const t0 = Date.now() + 5000;
+      for (let i = 0; i < 8; i++) {
+        const ping = await app.inject({
+          method: 'POST',
+          url: `/api/riders/${activeRider.id}/location`,
+          headers: { authorization: `Bearer ${activeRider.token}` },
+          payload: {
+            lat: activeRider.lat + (i + 1) * 0.0001,
+            lng: activeRider.lng,
+            ts: t0 + i * 5000,
+          },
+        });
+        expect(ping.statusCode).toBe(200);
+      }
+
+      const healedOrders = await redis.smembers(REDIS_KEYS.riderActiveOrders(activeRider.id));
+      expect(healedOrders).toContain(orderId);
+
+      const histLen = await redis.llen(REDIS_KEYS.ridersHistoryQueue);
+      expect(histLen).toBeLessThanOrEqual(5);
+
+      // Rehydration uses latest rider_location_history over users.lat/lng, and skips riders with NO stored location
+      const movedLat = 13.05;
+      const movedLng = 77.65;
+      await pool.query(
+        `INSERT INTO rider_location_history (rider_id, lat, lng, at) VALUES ($1, $2, $3, now())`,
+        [activeRider.id, movedLat, movedLng]
+      );
+
+      const noLocRiderId = crypto.randomUUID();
+      await pool.query(
+        `INSERT INTO users (id, role, name, lat, lng) VALUES ($1, 'rider', 'NoLocRider', NULL, NULL)`,
+        [noLocRiderId]
+      );
+      await pool.query(
+        `INSERT INTO riders (user_id, capacity, reserved_slots, is_online, last_seen_at) VALUES ($1, 2, 0, true, now())`,
+        [noLocRiderId]
+      );
+
+      await redis.flushall();
+      await sweepOfflineRiders();
+
+      const restoredPos = await redis.geopos(REDIS_KEYS.ridersGeo, activeRider.id);
+      expect(restoredPos[0]).not.toBeNull();
+      expect(Number(restoredPos[0]![1])).toBeCloseTo(movedLat, 3);
+      expect(Number(restoredPos[0]![0])).toBeCloseTo(movedLng, 3);
+
+      // Rider with no stored location must NOT be placed at fake coordinates in GEO
+      const noLocGeo = await redis.geopos(REDIS_KEYS.ridersGeo, noLocRiderId);
+      expect(noLocGeo[0]).toBeNull();
+      expect(await redis.zscore(REDIS_KEYS.ridersLastSeen, noLocRiderId)).not.toBeNull();
+
+      await pool.query(`DELETE FROM users WHERE id = $1`, [noLocRiderId]);
+    } finally {
+      await pool.query(`DELETE FROM orders WHERE id = $1`, [orderId]);
+      await redis.del(REDIS_KEYS.ridersHistoryQueue);
+      config.OFFLINE_AFTER_SECONDS = prevOfflineSec;
+      config.REDIS_HISTORY_MAXLEN = prevHistMax;
+    }
+  });
 });

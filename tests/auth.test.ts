@@ -3,8 +3,8 @@ import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app';
 import { config, loadConfig } from '../src/config';
 import { runMigrations } from '../src/db/migrate';
-import { closePool, pool } from '../src/db/pool';
-import { redis } from '../src/db/redis';
+import { closePool, pool, buildPoolConfig, connectWithRetry } from '../src/db/pool';
+import { redis, buildRedisOptions, checkRedisEvictionPolicy } from '../src/db/redis';
 import { REDIS_KEYS } from '../src/modules/auth/auth.service';
 
 describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
@@ -217,5 +217,79 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
     expect(largeRes.statusCode).toBe(413);
     expect(largeRes.json().error.code).toBe('PAYLOAD_TOO_LARGE');
     expect(largeRes.json().error.request_id).toBeTruthy();
+  });
+
+  it('supports Neon SSL URLs, small pool caps, cold-start retries, rediss TLS, and eviction policy checks', async () => {
+    // 1) Neon SSL + pool max defaults
+    const cfg = loadConfig({});
+    expect(cfg.PG_POOL_MAX).toBe(8);
+    expect(cfg.REDIS_STREAM_MAXLEN).toBe(50);
+    expect(cfg.REDIS_STREAM_TTL_SECONDS).toBe(7200);
+    expect(cfg.REDIS_HISTORY_MAXLEN).toBe(2000);
+
+    const neonPoolCfg = buildPoolConfig(
+      'postgres://user:pass@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require',
+      8
+    );
+    expect(neonPoolCfg.max).toBe(8);
+    expect(neonPoolCfg.ssl).toEqual({ rejectUnauthorized: false });
+
+    const verifyFullCfg = buildPoolConfig(
+      'postgres://user:pass@db.example.com/neondb?sslmode=verify-full',
+      6
+    );
+    expect(verifyFullCfg.max).toBe(6);
+    expect(verifyFullCfg.ssl).toEqual({ rejectUnauthorized: true });
+
+    const localCfg = buildPoolConfig('postgres://tomato:tomato@localhost:5432/tomato_live', 8);
+    expect(localCfg.ssl).toBeUndefined();
+
+    // 2) Cold-start retry handles transient errors cleanly and fails fast on permanent errors
+    let attempts = 0;
+    const fakeClient = {} as Awaited<ReturnType<typeof pool.connect>>;
+    const recovered = await connectWithRetry({
+      maxAttempts: 4,
+      baseDelayMs: 5,
+      connectFn: async () => {
+        attempts++;
+        if (attempts < 3) {
+          throw Object.assign(new Error('Connection terminated unexpectedly'), { code: '57P03' });
+        }
+        return fakeClient;
+      },
+    });
+    expect(recovered).toBe(fakeClient);
+    expect(attempts).toBe(3);
+
+    await expect(
+      connectWithRetry({
+        maxAttempts: 4,
+        baseDelayMs: 5,
+        connectFn: async () => {
+          throw Object.assign(new Error('password authentication failed'), { code: '28P01' });
+        },
+      })
+    ).rejects.toThrow(/password authentication failed/);
+
+    // 3) rediss:// TLS options + BullMQ maxRetriesPerRequest: null
+    const tlsRedisOpts = buildRedisOptions(
+      'rediss://default:secret@red-abc.oregon-redis.render.com:6379',
+      'worker'
+    );
+    expect(tlsRedisOpts.maxRetriesPerRequest).toBeNull();
+    expect(tlsRedisOpts.tls).toEqual({ rejectUnauthorized: false });
+
+    const plainRedisOpts = buildRedisOptions('redis://localhost:6379', 'api');
+    expect(plainRedisOpts.maxRetriesPerRequest).toBeNull();
+    expect(plainRedisOpts.tls).toBeUndefined();
+
+    // 4) Real Redis eviction policy inspection + warning path for non-noeviction policies
+    const realPolicy = await checkRedisEvictionPolicy(redis);
+    expect(typeof realPolicy === 'string' || realPolicy === null).toBe(true);
+
+    const mockLruPolicy = await checkRedisEvictionPolicy({
+      config: async () => ['maxmemory-policy', 'allkeys-lru'],
+    });
+    expect(mockLruPolicy).toBe('allkeys-lru');
   });
 });
