@@ -14,7 +14,7 @@ json_get() {
   if command -v node >/dev/null 2>&1; then
     node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); const val = (${expr}); if (val === undefined || val === null) process.exit(1); console.log(typeof val === 'object' ? JSON.stringify(val) : val);"
   else
-    python3 -c "import sys, json; d = json.load(sys.stdin); print(eval('${expr}', {'d': d}))"
+    python3 -c "import sys, json; from types import SimpleNamespace; d = json.load(sys.stdin, object_hook=lambda o: SimpleNamespace(**o)); print(eval('${expr}', {'d': d}))"
   fi
 }
 
