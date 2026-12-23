@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import Fastify, { FastifyInstance } from 'fastify';
+import Fastify, { FastifyInstance, LogController } from 'fastify';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import {
@@ -39,9 +39,18 @@ export function isNonCriticalSheddablePath(routeUrl: string): boolean {
 export async function buildApp(): Promise<FastifyInstance> {
   startEventLoopMonitor();
 
+  const disableReqLogs =
+    config.LOW_RESOURCE_MODE ||
+    config.LOG_LEVEL === 'warn' ||
+    config.LOG_LEVEL === 'error' ||
+    config.LOG_LEVEL === 'fatal' ||
+    config.LOG_LEVEL === 'silent';
+
   const app = Fastify({
     logger: loggerOptions,
-    disableRequestLogging: config.LOW_RESOURCE_MODE,
+    logController: new LogController({
+      disableRequestLogging: disableReqLogs,
+    }),
     bodyLimit: config.BODY_LIMIT_BYTES,
     trustProxy: true,
     forceCloseConnections: 'idle',
