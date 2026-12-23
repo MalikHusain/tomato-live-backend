@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pool } from './pool';
+import { connectWithRetry } from './pool';
 import { logger } from '../common/logger';
 
 const MIGRATION_LOCK_ID = 48291042;
@@ -22,7 +22,7 @@ export async function runMigrations(): Promise<void> {
     .filter((f) => f.endsWith('.sql'))
     .sort();
 
-  const client = await pool.connect();
+  const client = await connectWithRetry();
   try {
     // Advisory lock serializes migrations across concurrent API/worker replicas booting together
     await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_ID]);

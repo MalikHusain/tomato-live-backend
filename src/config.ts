@@ -43,8 +43,12 @@ const envSchema = z
     ROLE: z.enum(['all', 'api', 'worker']).default('all'),
 
     DATABASE_URL: z.string().min(1).default('postgres://tomato:tomato@localhost:5432/tomato_live'),
+    PG_POOL_MAX: z.coerce.number().int().min(2).max(100).default(8),
     REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
     BULLMQ_PREFIX: z.string().min(1).default('tomato'),
+    REDIS_STREAM_MAXLEN: z.coerce.number().int().min(10).max(1000).default(50),
+    REDIS_STREAM_TTL_SECONDS: z.coerce.number().int().min(60).max(86400).default(7200),
+    REDIS_HISTORY_MAXLEN: z.coerce.number().int().min(100).max(20000).default(2000),
 
     JWT_SECRET: z.string().optional(),
     JWT_EXPIRES_IN: z.string().default('7d'),
