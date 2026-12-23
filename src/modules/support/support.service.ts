@@ -1,6 +1,7 @@
 import { AuthUser } from '../../common/auth';
 import { haversineKm } from '../../common/geoMath';
 import { logger } from '../../common/logger';
+import { recordLlmOutcome } from '../../common/metrics';
 import { config } from '../../config';
 import { pool } from '../../db/pool';
 import { redis } from '../../db/redis';
@@ -8,7 +9,7 @@ import { REDIS_KEYS } from '../auth/auth.service';
 import { OrderRow, OrderStatus } from '../orders/stateMachine';
 import { getOrderEta } from '../tracking/eta.service';
 import { classifyOrderDelay, DelayClassification, DelayOfferInput } from './delay';
-import { getSupportLlmProvider, LlmMessage, LlmToolDef } from './llm';
+import { getSupportLlmProvider, LlmCallError, LlmMessage, LlmToolDef } from './llm';
 
 const MAX_TOOL_ITERATIONS = 4;
 
@@ -513,6 +514,7 @@ export async function askSupport(
           role: 'assistant',
           content: '',
           toolCalls: resp.toolCalls,
+          ...(resp.rawParts ? { rawParts: resp.rawParts } : {}),
         });
 
         for (const call of resp.toolCalls) {
@@ -532,9 +534,19 @@ export async function askSupport(
         }
       }
     } catch (err) {
-      logger.warn({ err, provider: provider.name }, 'Support LLM failed; falling back to deterministic template');
+      if (!(err instanceof LlmCallError)) {
+        const detail = err instanceof Error ? err.message.slice(0, 200) : 'unknown_error';
+        recordLlmOutcome({ kind: 'provider_error', detail });
+        logger.warn(
+          { reason: 'provider_error', detail, provider: provider.name },
+          'Support LLM failed; falling back to deterministic template'
+        );
+      }
       llmAnswer = null;
     }
+  } else {
+    recordLlmOutcome('skipped_no_key');
+    logger.warn({ reason: 'no_api_key' }, 'Support LLM skipped: no_api_key');
   }
 
   let finalAnswer: string;
@@ -546,6 +558,12 @@ export async function askSupport(
     finalAnswer = llmAnswer;
     source = 'llm';
   } else {
+    if (llmAnswer) {
+      logger.warn(
+        { reason: 'ungrounded', orderId: targetOrderId },
+        'Support LLM answer failed grounding check; falling back to deterministic template'
+      );
+    }
     toolsUsed.add('get_order_status');
     toolsUsed.add('get_rider_location_and_eta');
     if (isDelayQuestion(input.question)) {

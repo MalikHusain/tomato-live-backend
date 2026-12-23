@@ -1,4 +1,5 @@
 import { logger } from '../../common/logger';
+import { recordLlmOutcome } from '../../common/metrics';
 import { config } from '../../config';
 
 export interface LlmToolCall {
@@ -10,17 +11,22 @@ export interface LlmToolCall {
 export interface LlmToolDef {
   name: string;
   description: string;
-  parameters: Record<string, unknown>;
+  parameters?: Record<string, unknown>;
 }
 
 export type LlmMessage =
   | { role: 'system'; content: string }
   | { role: 'user'; content: string }
-  | { role: 'assistant'; content: string; toolCalls?: LlmToolCall[] }
+  | {
+      role: 'assistant';
+      content: string;
+      toolCalls?: LlmToolCall[];
+      rawParts?: Array<Record<string, unknown>>;
+    }
   | { role: 'tool'; name: string; toolCallId: string; content: string };
 
 export type LlmResponse =
-  | { type: 'tool_calls'; toolCalls: LlmToolCall[] }
+  | { type: 'tool_calls'; toolCalls: LlmToolCall[]; rawParts?: Array<Record<string, unknown>> }
   | { type: 'text'; text: string };
 
 export interface LlmProvider {
@@ -28,15 +34,41 @@ export interface LlmProvider {
   chat(messages: LlmMessage[], tools: LlmToolDef[]): Promise<LlmResponse>;
 }
 
+export class LlmCallError extends Error {
+  constructor(
+    public readonly kind: string,
+    public readonly detail?: string
+  ) {
+    super(detail ? `${kind}: ${detail}` : kind);
+  }
+}
+
 const LLM_TIMEOUT_MS = 8_000;
+
+export function sanitizeProviderDetail(raw: string, apiKey?: string): string {
+  let clean = raw.replace(/\s+/g, ' ').trim();
+  if (apiKey && apiKey.length > 0) {
+    clean = clean.split(apiKey).join('[REDACTED]');
+  }
+  clean = clean.replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]');
+  return clean.slice(0, 200);
+}
+
+function hasNonEmptyProperties(parameters?: Record<string, unknown>): boolean {
+  if (!parameters) return false;
+  const props = parameters.properties;
+  return Boolean(props && typeof props === 'object' && Object.keys(props).length > 0);
+}
 
 export class GeminiProvider implements LlmProvider {
   public readonly name = 'gemini';
 
   public async chat(messages: LlmMessage[], tools: LlmToolDef[]): Promise<LlmResponse> {
-    const apiKey = config.LLM_API_KEY;
+    const apiKey = config.LLM_API_KEY.trim();
     if (!apiKey) {
-      throw new Error('LLM_API_KEY is not configured');
+      recordLlmOutcome('skipped_no_key');
+      logger.warn({ reason: 'no_api_key' }, 'Support LLM skipped: no_api_key');
+      throw new LlmCallError('no_api_key');
     }
 
     const systemMsg = messages.find((m) => m.role === 'system');
@@ -47,14 +79,18 @@ export class GeminiProvider implements LlmProvider {
       if (msg.role === 'user') {
         contents.push({ role: 'user', parts: [{ text: msg.content }] });
       } else if (msg.role === 'assistant') {
-        const parts: Array<Record<string, unknown>> = [];
-        if (msg.content) parts.push({ text: msg.content });
-        if (msg.toolCalls) {
-          for (const tc of msg.toolCalls) {
-            parts.push({ functionCall: { name: tc.name, args: tc.arguments } });
+        if (msg.rawParts && msg.rawParts.length > 0) {
+          contents.push({ role: 'model', parts: msg.rawParts });
+        } else {
+          const parts: Array<Record<string, unknown>> = [];
+          if (msg.content) parts.push({ text: msg.content });
+          if (msg.toolCalls) {
+            for (const tc of msg.toolCalls) {
+              parts.push({ functionCall: { name: tc.name, args: tc.arguments } });
+            }
           }
+          contents.push({ role: 'model', parts });
         }
-        contents.push({ role: 'model', parts });
       } else if (msg.role === 'tool') {
         let parsedResp: Record<string, unknown>;
         try {
@@ -76,6 +112,16 @@ export class GeminiProvider implements LlmProvider {
       }
     }
 
+    const modelLower = config.LLM_MODEL.toLowerCase();
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0.1,
+      maxOutputTokens: 1024,
+    };
+    // Disable thinking tokens on 2.5 Flash/Lite so tool/text output never starves under token budget
+    if (modelLower.includes('2.5') && !modelLower.includes('pro')) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+
     const body: Record<string, unknown> = {
       contents,
       tools: [
@@ -83,14 +129,12 @@ export class GeminiProvider implements LlmProvider {
           functionDeclarations: tools.map((t) => ({
             name: t.name,
             description: t.description,
-            parameters: t.parameters,
+            // Gemini rejects OBJECT schemas whose `properties` map is empty
+            ...(hasNonEmptyProperties(t.parameters) ? { parameters: t.parameters } : {}),
           })),
         },
       ],
-      generationConfig: {
-        temperature: 0.1,
-        maxOutputTokens: 300,
-      },
+      generationConfig,
     };
 
     if (systemMsg) {
@@ -98,37 +142,80 @@ export class GeminiProvider implements LlmProvider {
     }
 
     const model = encodeURIComponent(config.LLM_MODEL);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
-    });
-
-    if (!res.ok) {
-      logger.warn({ status: res.status, model: config.LLM_MODEL }, 'Gemini API request failed');
-      throw new Error(`Gemini API failed with HTTP ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+      });
+    } catch (err) {
+      const errName = (err as { name?: string })?.name ?? '';
+      const isTimeout = errName === 'TimeoutError' || errName === 'AbortError';
+      const kind = isTimeout ? 'timeout' : 'network_error';
+      const detail = sanitizeProviderDetail(
+        err instanceof Error ? err.message : String(err),
+        apiKey
+      );
+      recordLlmOutcome({ kind, detail });
+      logger.warn({ reason: kind, detail, model: config.LLM_MODEL }, 'Support Gemini fetch failed');
+      throw new LlmCallError(kind, detail);
     }
 
-    const json = (await res.json()) as {
+    if (!res.ok) {
+      const rawErr = await res.text().catch(() => '');
+      const detail = sanitizeProviderDetail(rawErr, apiKey);
+      const kind = `http_${res.status}`;
+      recordLlmOutcome({ kind, detail });
+      logger.warn(
+        { reason: kind, detail, model: config.LLM_MODEL },
+        'Support Gemini HTTP request failed'
+      );
+      throw new LlmCallError(kind, detail);
+    }
+
+    let json: {
       candidates?: Array<{
         content?: {
-          parts?: Array<{
-            text?: string;
-            functionCall?: { name?: string; args?: Record<string, unknown> };
-          }>;
+          parts?: Array<Record<string, unknown>>;
         };
       }>;
     };
+    try {
+      json = (await res.json()) as typeof json;
+    } catch {
+      recordLlmOutcome({ kind: 'bad_response_shape', detail: 'Invalid JSON response' });
+      logger.warn(
+        { reason: 'bad_response_shape', detail: 'Invalid JSON response', model: config.LLM_MODEL },
+        'Support Gemini response parse failed'
+      );
+      throw new LlmCallError('bad_response_shape', 'Invalid JSON response');
+    }
 
-    const parts = json.candidates?.[0]?.content?.parts ?? [];
+    const parts = json?.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(parts) || parts.length === 0) {
+      recordLlmOutcome({ kind: 'bad_response_shape', detail: 'Empty candidates parts' });
+      logger.warn(
+        { reason: 'bad_response_shape', detail: 'Empty candidates parts', model: config.LLM_MODEL },
+        'Support Gemini returned bad_response_shape'
+      );
+      throw new LlmCallError('bad_response_shape', 'Empty candidates parts');
+    }
+
     const toolCalls: LlmToolCall[] = [];
     const textParts: string[] = [];
 
     for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
+      const part = parts[i] as {
+        text?: string;
+        functionCall?: { name?: string; args?: Record<string, unknown> };
+      };
       if (part.functionCall?.name) {
         toolCalls.push({
           id: `call_${i}_${Date.now()}`,
@@ -141,17 +228,31 @@ export class GeminiProvider implements LlmProvider {
     }
 
     if (toolCalls.length > 0) {
-      return { type: 'tool_calls', toolCalls };
+      recordLlmOutcome('ok');
+      return { type: 'tool_calls', toolCalls, rawParts: parts };
     }
     if (textParts.length > 0) {
+      recordLlmOutcome('ok');
       return { type: 'text', text: textParts.join('\n') };
     }
 
-    throw new Error('Gemini returned empty response');
+    recordLlmOutcome({ kind: 'bad_response_shape', detail: 'No text or functionCall parts' });
+    logger.warn(
+      {
+        reason: 'bad_response_shape',
+        detail: 'No text or functionCall parts',
+        model: config.LLM_MODEL,
+      },
+      'Support Gemini returned bad_response_shape'
+    );
+    throw new LlmCallError('bad_response_shape', 'No text or functionCall parts');
   }
 }
 
-export type MockLlmHandler = (messages: LlmMessage[], tools: LlmToolDef[]) => Promise<LlmResponse> | LlmResponse;
+export type MockLlmHandler = (
+  messages: LlmMessage[],
+  tools: LlmToolDef[]
+) => Promise<LlmResponse> | LlmResponse;
 
 export class MockLlmProvider implements LlmProvider {
   public readonly name = 'mock';

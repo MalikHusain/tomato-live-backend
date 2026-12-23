@@ -11,7 +11,8 @@ import {
   classifyOrderDelay,
   sweepLateAndDeliveredOrders,
 } from '../src/modules/support/delay';
-import { MockLlmProvider, setSupportLlmProvider } from '../src/modules/support/llm';
+import { getLlmStatusSnapshot } from '../src/common/metrics';
+import { GeminiProvider, MockLlmProvider, setSupportLlmProvider } from '../src/modules/support/llm';
 import {
   toolGetDelayAnalysis,
   toolGetOrderStatus,
@@ -552,6 +553,176 @@ describe('Phase 7: AI Support & Delay Classification', () => {
       ).toBe(true);
     } finally {
       config.LLM_API_KEY = prevKey;
+    }
+  });
+
+  it('GeminiProvider formats v1beta REST requests cleanly and records sanitized llm_status errors', async () => {
+    const prevKey = config.LLM_API_KEY;
+    const prevModel = config.LLM_MODEL;
+    const origFetch = globalThis.fetch;
+
+    try {
+      // 1) Missing API key -> no_api_key warning & skipped telemetry
+      config.LLM_API_KEY = '';
+      const askNoKey = await app.inject({
+        method: 'POST',
+        url: '/api/support/ask',
+        headers: { authorization: `Bearer ${customer.token}` },
+        payload: { question: 'Where is my order?' },
+      });
+      expect(askNoKey.statusCode).toBe(200);
+      expect(askNoKey.json().source).toBe('fallback');
+
+      const metricsNoKey = await app.inject({
+        method: 'GET',
+        url: '/api/admin/metrics',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(metricsNoKey.statusCode).toBe(200);
+      expect(metricsNoKey.json().llm_status).toMatchObject({
+        configured: false,
+        last_error_kind: 'no_api_key',
+      });
+
+      // 2) Configured GeminiProvider request format + preserved rawParts on tool loop
+      config.LLM_API_KEY = 'AIzaSyFakeSecretTestKey1234567890';
+      config.LLM_MODEL = 'gemini-2.5-flash';
+      const gemini = new GeminiProvider();
+
+      const capturedCalls: Array<{
+        url: string;
+        headers: Record<string, string>;
+        body: Record<string, unknown>;
+      }> = [];
+
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        capturedCalls.push({ url, headers, body });
+
+        if (capturedCalls.length === 1) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        thoughtSignature: 'sig-abc',
+                        functionCall: { name: 'get_latest_order_for_customer', args: {} },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Here is your order status.' }] } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const toolResp = await gemini.chat(
+        [
+          { role: 'system', content: 'Be brief.' },
+          { role: 'user', content: 'Where is my order?' },
+        ],
+        [
+          { name: 'get_latest_order_for_customer', description: 'Latest order' },
+          {
+            name: 'get_order_status',
+            description: 'Status',
+            parameters: {
+              type: 'OBJECT',
+              properties: { order_id: { type: 'STRING' } },
+              required: ['order_id'],
+            },
+          },
+        ]
+      );
+      expect(toolResp.type).toBe('tool_calls');
+      expect(capturedCalls[0].url).toBe(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+      );
+      expect(capturedCalls[0].url).not.toContain('key=');
+      expect(capturedCalls[0].headers['x-goog-api-key']).toBe(config.LLM_API_KEY);
+      expect(capturedCalls[0].body.generationConfig).toMatchObject({
+        maxOutputTokens: 1024,
+        thinkingConfig: { thinkingBudget: 0 },
+      });
+      const decls = (
+        capturedCalls[0].body.tools as Array<{ functionDeclarations: Array<Record<string, unknown>> }>
+      )[0].functionDeclarations;
+      expect(decls[0].parameters).toBeUndefined();
+      expect(decls[1].parameters).toBeDefined();
+
+      // Replay with rawParts -> preserved verbatim in model turn
+      const textResp = await gemini.chat(
+        [
+          { role: 'system', content: 'Be brief.' },
+          { role: 'user', content: 'Where is my order?' },
+          {
+            role: 'assistant',
+            content: '',
+            toolCalls: toolResp.type === 'tool_calls' ? toolResp.toolCalls : [],
+            rawParts: toolResp.type === 'tool_calls' ? toolResp.rawParts : [],
+          },
+          {
+            role: 'tool',
+            name: 'get_latest_order_for_customer',
+            toolCallId: 'c1',
+            content: JSON.stringify({ order_id: 'o-1' }),
+          },
+        ],
+        []
+      );
+      expect(textResp).toEqual({ type: 'text', text: 'Here is your order status.' });
+      const secondContents = capturedCalls[1].body.contents as Array<{
+        role: string;
+        parts: Array<Record<string, unknown>>;
+      }>;
+      expect(secondContents[1].role).toBe('model');
+      expect(secondContents[1].parts[0].thoughtSignature).toBe('sig-abc');
+
+      // 3) HTTP 400 with API key leakage in provider error body -> redacted & truncated to <= 200 chars
+      const longMsg = `Bad key ${config.LLM_API_KEY} in request ` + 'x'.repeat(250);
+      globalThis.fetch = (async () =>
+        new Response(longMsg, { status: 400 })) as unknown as typeof fetch;
+      await expect(gemini.chat([{ role: 'user', content: 'hi' }], [])).rejects.toThrow(/http_400/);
+      const snap400 = getLlmStatusSnapshot(true, config.LLM_MODEL);
+      expect(snap400.last_error_kind).toBe('http_400');
+      expect(snap400.last_error_detail).not.toContain(config.LLM_API_KEY);
+      expect((snap400.last_error_detail ?? '').length).toBeLessThanOrEqual(200);
+
+      // 4) Bad response shape -> bad_response_shape
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ candidates: [] }), { status: 200 })) as unknown as typeof fetch;
+      await expect(gemini.chat([{ role: 'user', content: 'hi' }], [])).rejects.toThrow(
+        /bad_response_shape/
+      );
+      expect(getLlmStatusSnapshot(true, config.LLM_MODEL).last_error_kind).toBe(
+        'bad_response_shape'
+      );
+
+      // 5) Timeout -> timeout
+      globalThis.fetch = (async () => {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }) as unknown as typeof fetch;
+      await expect(gemini.chat([{ role: 'user', content: 'hi' }], [])).rejects.toThrow(/timeout/);
+      expect(getLlmStatusSnapshot(true, config.LLM_MODEL).last_error_kind).toBe('timeout');
+    } finally {
+      globalThis.fetch = origFetch;
+      config.LLM_API_KEY = prevKey;
+      config.LLM_MODEL = prevModel;
     }
   });
 });

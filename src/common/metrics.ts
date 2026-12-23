@@ -1,3 +1,5 @@
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+
 export type SweeperName =
   | 'unassigned_ready'
   | 'expired_offers'
@@ -20,6 +22,106 @@ const MAX_DURATION_SAMPLES = 500;
 const startedAtMs = Date.now();
 const dispatchAttemptTimestampsMs: number[] = [];
 let totalDispatchAttempts = 0;
+
+// LLM diagnostics state
+let llmCalls = 0;
+let llmFailures = 0;
+let llmLastOkAt: string | null = null;
+let llmLastErrorKind: string | null = null;
+let llmLastErrorDetail: string | null = null;
+
+// Event-loop lag monitoring (resolution 20ms + 250ms ticker for instant current lag)
+const elMonitor = monitorEventLoopDelay({ resolution: 20 });
+let elStarted = false;
+let elTicker: NodeJS.Timeout | null = null;
+let lastTickExpectedAt = 0;
+let currentLagMs = 0;
+let smoothedLagMs = 0;
+
+export function startEventLoopMonitor(): void {
+  if (!elStarted) {
+    elMonitor.enable();
+    elStarted = true;
+  }
+  if (!elTicker) {
+    lastTickExpectedAt = performance.now() + 250;
+    elTicker = setInterval(() => {
+      const now = performance.now();
+      const lag = Math.max(0, now - lastTickExpectedAt);
+      currentLagMs = Number(lag.toFixed(2));
+      smoothedLagMs = Number((0.4 * currentLagMs + 0.6 * smoothedLagMs).toFixed(2));
+      lastTickExpectedAt = now + 250;
+    }, 250);
+    elTicker.unref();
+  }
+}
+
+export function stopEventLoopMonitor(): void {
+  if (elTicker) {
+    clearInterval(elTicker);
+    elTicker = null;
+  }
+  if (elStarted) {
+    elMonitor.disable();
+    elStarted = false;
+  }
+}
+
+let lagOverrideForTestMs: number | null = null;
+
+export function setEventLoopLagOverrideForTest(lagMs: number | null): void {
+  lagOverrideForTestMs = lagMs;
+}
+
+export function getCurrentEventLoopLagMs(): number {
+  if (lagOverrideForTestMs !== null) {
+    return lagOverrideForTestMs;
+  }
+  return Math.max(currentLagMs, smoothedLagMs);
+}
+
+export function getEventLoopLagSnapshot() {
+  const nsToMs = (ns: number) => Number((Math.max(0, ns) / 1e6).toFixed(2));
+  return {
+    current_ms: currentLagMs,
+    smoothed_ms: smoothedLagMs,
+    p50_ms: elStarted ? nsToMs(elMonitor.percentile(50)) : 0,
+    p95_ms: elStarted ? nsToMs(elMonitor.percentile(95)) : 0,
+    max_ms: elStarted ? nsToMs(elMonitor.max) : 0,
+  };
+}
+
+export function recordLlmOutcome(
+  outcome: 'ok' | 'skipped_no_key' | { kind: string; detail?: string }
+): void {
+  if (outcome === 'skipped_no_key') {
+    llmLastErrorKind = 'no_api_key';
+    llmLastErrorDetail = null;
+    return;
+  }
+  llmCalls += 1;
+  if (outcome === 'ok') {
+    llmLastOkAt = new Date().toISOString();
+    llmLastErrorKind = null;
+    llmLastErrorDetail = null;
+    return;
+  }
+  llmFailures += 1;
+  llmLastErrorKind = outcome.kind;
+  llmLastErrorDetail = outcome.detail ? outcome.detail.slice(0, 200) : null;
+}
+
+export function getLlmStatusSnapshot(configured: boolean, model: string) {
+  return {
+    configured,
+    model,
+    calls: llmCalls,
+    failures: llmFailures,
+    last_ok_at: llmLastOkAt,
+    last_error_kind: llmLastErrorKind,
+    last_error_detail: llmLastErrorDetail,
+  };
+}
 
 const sweeperBuckets: Record<SweeperName, SweeperBucket> = {
   unassigned_ready: createEmptyBucket(),

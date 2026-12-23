@@ -2,11 +2,20 @@
 set -euo pipefail
 
 # Verifies POST /api/support/ask on a running/deployed URL (including live Gemini LLM vs fallback).
-# Usage: bash deploy/live-ai-check.sh <BASE_URL>
+# Usage: bash deploy/live-ai-check.sh <BASE_URL> [--admin-token <TOKEN>]
 
 BASE_URL="${1:-}"
+shift || true
+ADMIN_TOKEN="${ADMIN_TOKEN:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --admin-token) ADMIN_TOKEN="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
 if [ -z "$BASE_URL" ]; then
-  echo "Usage: deploy/live-ai-check.sh <BASE_URL>" >&2
+  echo "Usage: deploy/live-ai-check.sh <BASE_URL> [--admin-token <TOKEN>]" >&2
   exit 1
 fi
 BASE_URL="${BASE_URL%/}"
@@ -93,5 +102,11 @@ ask_and_print "where is my order? (with order_id)" "{\"question\":\"where is my 
 ask_and_print "why is it late? (with order_id)" "{\"question\":\"why is it late?\",\"order_id\":\"${ORDER_ID}\"}"
 ask_and_print "where is my order? (no order_id)" '{"question":"where is my order?"}'
 ask_and_print "why is it late? (no order_id)" '{"question":"why is it late?"}'
+
+if [ -n "$ADMIN_TOKEN" ]; then
+  echo "--- /api/admin/metrics llm_status ---"
+  curl -fsS "${BASE_URL}/api/admin/metrics" -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+    | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(JSON.stringify(d.llm_status, null, 2));"
+fi
 
 echo "[5/5] LIVE AI CHECK PASS for order ${ORDER_ID}"

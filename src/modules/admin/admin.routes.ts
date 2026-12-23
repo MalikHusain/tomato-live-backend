@@ -2,8 +2,13 @@ import { FastifyInstance } from 'fastify';
 import { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { authenticate, requireRole } from '../../common/auth';
-import { getSweeperMetricsSnapshot } from '../../common/metrics';
+import {
+  getEventLoopLagSnapshot,
+  getLlmStatusSnapshot,
+  getSweeperMetricsSnapshot,
+} from '../../common/metrics';
 import { errorResponseSchema } from '../../common/schemas';
+import { config } from '../../config';
 import { pool } from '../../db/pool';
 import { getDispatchQueueCounts, getSystemInvariants } from '../dispatch/dispatch.service';
 import { getAdminSurgeSnapshot } from '../dispatch/surge.service';
@@ -113,6 +118,22 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
               delay_classifier: sweeperBucketSchema,
               stale_cleanup: sweeperBucketSchema,
             }),
+            event_loop_lag: z.object({
+              current_ms: z.number(),
+              smoothed_ms: z.number(),
+              p50_ms: z.number(),
+              p95_ms: z.number(),
+              max_ms: z.number(),
+            }),
+            llm_status: z.object({
+              configured: z.boolean(),
+              model: z.string(),
+              calls: z.number().int(),
+              failures: z.number().int(),
+              last_ok_at: z.string().nullable(),
+              last_error_kind: z.string().nullable(),
+              last_error_detail: z.string().nullable(),
+            }),
           }),
           401: errorResponseSchema,
           403: errorResponseSchema,
@@ -132,6 +153,11 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
           idle: pool.idleCount,
           waiting: pool.waitingCount,
         },
+        event_loop_lag: getEventLoopLagSnapshot(),
+        llm_status: getLlmStatusSnapshot(
+          config.LLM_API_KEY.trim().length > 0,
+          config.LLM_MODEL
+        ),
       };
     }
   );
