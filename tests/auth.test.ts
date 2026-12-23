@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, isNonCriticalSheddablePath } from '../src/app';
-import { signToken } from '../src/common/auth';
+import { signToken, verifyToken } from '../src/common/auth';
 import { setEventLoopLagOverrideForTest } from '../src/common/metrics';
 import { config, loadConfig } from '../src/config';
 import { runMigrations } from '../src/db/migrate';
@@ -221,23 +222,24 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
     expect(largeRes.json().error.request_id).toBeTruthy();
   });
 
-  it('supports Neon SSL URLs, small pool caps, cold-start retries, rediss TLS, and eviction policy checks', async () => {
-    // 1) Neon SSL + pool max defaults
+  it('supports SSL Postgres URLs, small pool caps, cold-start retries, rediss TLS, and eviction policy checks', async () => {
+    // 1) Remote SSL + pool max defaults
     const cfg = loadConfig({});
     expect(cfg.PG_POOL_MAX).toBe(8);
+    expect(cfg.LOW_RESOURCE_MODE).toBe(false);
     expect(cfg.REDIS_STREAM_MAXLEN).toBe(50);
     expect(cfg.REDIS_STREAM_TTL_SECONDS).toBe(7200);
     expect(cfg.REDIS_HISTORY_MAXLEN).toBe(2000);
 
-    const neonPoolCfg = buildPoolConfig(
-      'postgres://user:pass@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require',
+    const sslPoolCfg = buildPoolConfig(
+      'postgres://user:pass@db.example.com/tomato_live?sslmode=require',
       8
     );
-    expect(neonPoolCfg.max).toBe(8);
-    expect(neonPoolCfg.ssl).toEqual({ rejectUnauthorized: false });
+    expect(sslPoolCfg.max).toBe(8);
+    expect(sslPoolCfg.ssl).toEqual({ rejectUnauthorized: false });
 
     const verifyFullCfg = buildPoolConfig(
-      'postgres://user:pass@db.example.com/neondb?sslmode=verify-full',
+      'postgres://user:pass@db.example.com/tomato_live?sslmode=verify-full',
       6
     );
     expect(verifyFullCfg.max).toBe(6);
@@ -275,7 +277,7 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
 
     // 3) rediss:// TLS options + BullMQ maxRetriesPerRequest: null
     const tlsRedisOpts = buildRedisOptions(
-      'rediss://default:secret@red-abc.oregon-redis.render.com:6379',
+      'rediss://default:secret@redis.example.com:6379',
       'worker'
     );
     expect(tlsRedisOpts.maxRetriesPerRequest).toBeNull();
@@ -386,5 +388,93 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
       setEventLoopLagOverrideForTest(null);
       config.OVERLOAD_LAG_THRESHOLD_MS = prevThreshold;
     }
+  });
+
+  it('cached HS256 verification rejects forged/expired/alg-none/wrong-role/missing-sub/malformed/wrong-secret JWTs and never extends cache past exp', async () => {
+    const signCustom = (headerObj: Record<string, unknown>, payloadObj: Record<string, unknown>, secret = config.JWT_SECRET) => {
+      const h = Buffer.from(JSON.stringify(headerObj)).toString('base64url');
+      const p = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+      const sig =
+        headerObj.alg === 'none'
+          ? ''
+          : crypto.createHmac('sha256', secret).update(`${h}.${p}`).digest('base64url');
+      return `${h}.${p}.${sig}`;
+    };
+
+    const validUser = {
+      id: '00000000-0000-4000-8000-000000000123',
+      role: 'customer' as const,
+      name: 'SecCheck',
+    };
+
+    // 1) Valid token is accepted right up to 1 ms before exp, then rejected immediately at exp (cache must never extend past exp)
+    const realNow = Date.now();
+    const expSec = Math.floor(realNow / 1000) + 5;
+    const shortLivedTok = signCustom(
+      { alg: 'HS256', typ: 'JWT' },
+      { sub: validUser.id, role: validUser.role, name: validUser.name, exp: expSec }
+    );
+
+    const nowSpy = vi.spyOn(Date, 'now');
+    try {
+      nowSpy.mockReturnValue((expSec - 2) * 1000);
+      expect(verifyToken(shortLivedTok)).toEqual(validUser);
+
+      // Hit cached entry right up to 1 ms before expiry
+      nowSpy.mockReturnValue(expSec * 1000 - 1);
+      expect(verifyToken(shortLivedTok)).toEqual(validUser);
+
+      // Exact exp timestamp -> cache bypassed & expired token rejected
+      nowSpy.mockReturnValue(expSec * 1000);
+      expect(() => verifyToken(shortLivedTok)).toThrow(/expired|Invalid/i);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // 2) Bad signature
+    const goodTok = signToken(validUser, '1h');
+    const [gh, gp, gs] = goodTok.split('.');
+    const badSigChar = gs.endsWith('a') ? 'b' : 'a';
+    expect(() => verifyToken(`${gh}.${gp}.${gs.slice(0, -1)}${badSigChar}`)).toThrow();
+
+    // 3) alg:none and non-HS256 algorithms rejected
+    expect(() =>
+      verifyToken(signCustom({ alg: 'none', typ: 'JWT' }, { sub: validUser.id, role: 'customer', exp: expSec + 600 }))
+    ).toThrow();
+    expect(() =>
+      verifyToken(signCustom({ alg: 'HS512', typ: 'JWT' }, { sub: validUser.id, role: 'customer', exp: expSec + 600 }))
+    ).toThrow();
+    expect(() =>
+      verifyToken(signCustom({ alg: 'RS256', typ: 'JWT' }, { sub: validUser.id, role: 'customer', exp: expSec + 600 }))
+    ).toThrow();
+
+    // 4) Wrong / unknown role & missing sub rejected; valid customer token rejected 403 on admin route
+    expect(() =>
+      verifyToken(signCustom({ alg: 'HS256', typ: 'JWT' }, { sub: validUser.id, role: 'superadmin', exp: expSec + 600 }))
+    ).toThrow();
+    expect(() =>
+      verifyToken(signCustom({ alg: 'HS256', typ: 'JWT' }, { role: 'customer', exp: expSec + 600 }))
+    ).toThrow();
+
+    const wrongRoleRoute = await app.inject({
+      method: 'GET',
+      url: '/api/admin/metrics',
+      headers: { authorization: `Bearer ${goodTok}` },
+    });
+    expect(wrongRoleRoute.statusCode).toBe(403);
+
+    // 5) Malformed tokens & wrong signing secret rejected
+    for (const bad of ['', 'not-a-jwt', 'a.b', 'a.b.c.d', '###.???.!!!']) {
+      expect(() => verifyToken(bad)).toThrow();
+    }
+    expect(() =>
+      verifyToken(
+        signCustom(
+          { alg: 'HS256', typ: 'JWT' },
+          { sub: validUser.id, role: 'customer', exp: expSec + 600 },
+          'completely_different_signing_secret_32_chars'
+        )
+      )
+    ).toThrow();
   });
 });
