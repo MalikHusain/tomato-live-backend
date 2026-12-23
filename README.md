@@ -7,7 +7,7 @@
 
 **Live URL**: `https://<LIVE_HOST>` *(update after VPS deployment)*  
 **Interactive OpenAPI Docs**: `https://<LIVE_HOST>/docs` (JSON spec at `/docs/json`)  
-**Docs & Reports**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) · [docs/simulation-report.md](docs/simulation-report.md) · [docs/perf-profile.md](docs/perf-profile.md) · [deploy/README-VPS.md](deploy/README-VPS.md)
+**Docs & Reports**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) · [docs/simulation-report.md](docs/simulation-report.md) · [docs/perf-profile.md](docs/perf-profile.md) · [deploy/README-VPS.md](deploy/README-VPS.md) · [deploy/README-RENDER.md](deploy/README-RENDER.md)
 
 ### How Graders Can Test
 ```bash
@@ -50,6 +50,7 @@ curl -N -H "Authorization: Bearer <CUSTOMER_OR_RIDER_JWT>" "$LIVE_BASE/api/order
 9. [AI Support & Delay Classification (`POST /api/support/ask`)](#ai-support--delay-classification-post-apisupportask)
 10. [Running Tests, Smoke Test, and Concurrency Simulator](#running-tests-smoke-test-and-concurrency-simulator)
 11. [Deployment Guide (Always-On VPS + Caddy Auto-HTTPS)](#deployment-guide-always-on-vps--caddy-auto-https)
+12. [Deploy on Render Free Tier (Neon Postgres + Render Key Value)](#deploy-on-render-free-tier-neon-postgres--render-key-value)
 
 ---
 
@@ -101,9 +102,13 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `LOG_LEVEL` | `info` | Pino log level (`fatal`..`silent`) |
 | `ROLE` | `all` | Process role: `all`, `api`, or `worker` |
 | `DOMAIN` | `:80` | Caddy site address (set to `<ip>.sslip.io` or domain for auto HTTPS) |
-| `DATABASE_URL` | `postgres://tomato:tomato@localhost:5432/tomato_live` | PostgreSQL connection URL |
-| `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
+| `DATABASE_URL` | `postgres://tomato:tomato@localhost:5432/tomato_live` | PostgreSQL connection URL (supports `?sslmode=require` for Neon) |
+| `PG_POOL_MAX` | `8` | Max PostgreSQL pool connections (`8` fits Neon free-tier limits cleanly) |
+| `REDIS_URL` | `redis://localhost:6379` | Redis connection URL (supports `redis://` and `rediss://` TLS) |
 | `BULLMQ_PREFIX` | `tomato` | Redis key prefix for BullMQ queues |
+| `REDIS_STREAM_MAXLEN` | `50` | Max retained events per order SSE replay stream (`order:stream:<id>`) |
+| `REDIS_STREAM_TTL_SECONDS` | `7200` | TTL (2 h) for per-order SSE replay streams in Redis |
+| `REDIS_HISTORY_MAXLEN` | `2000` | Max queued GPS pings in `riders:history_queue` before trimming (1 h TTL) |
 | `JWT_SECRET` | dev default in non-prod | **Required in production**: non-default secret ≥ 32 chars |
 | `JWT_EXPIRES_IN` | `7d` | JWT expiry (`jsonwebtoken` duration) |
 | `EVAL_ENABLED` | `false` | Enables `POST /api/eval/actors` when `true` (`404` otherwise) |
@@ -494,3 +499,19 @@ npm run simulate -- --base https://<YOUR_LIVE_HOST> --shape grader --riders 100 
    - Verify Docker log rotation is configured (`/etc/docker/daemon.json` with `max-size: "20m"`, `max-file: "5"`) and monitor disk (`df -h`) so Postgres WAL / logs never fill disk.
    - Verify Redis runs `--appendonly yes --maxmemory-policy noeviction` (prevents BullMQ eviction errors).
    - Add an external free HTTP ping check (e.g. UptimeRobot) on `https://<DOMAIN>/health` every 5 minutes.
+
+---
+
+## Deploy on Render Free Tier (Neon Postgres + Render Key Value)
+
+Tomato Live also supports zero-cost evaluation hosting via [render.yaml](render.yaml) and [deploy/README-RENDER.md](deploy/README-RENDER.md) without breaking the VPS `docker-compose.yml` + Caddy deployment:
+
+1. **Neon PostgreSQL (free)**: Use the **direct** connection string with `?sslmode=require` (keeps migration `pg_advisory_lock` working). `PG_POOL_MAX` defaults to `8`, idle sockets close cleanly without crashing, and startup retries transient Neon scale-to-zero cold-start errors with exponential backoff (`connectWithRetry()`).
+2. **Render Key Value / Redis (free 25 MB)**: Supports both `redis://` and `rediss://` TLS (`maxRetriesPerRequest: null`), caps BullMQ `removeOnFail` (`25`) / event streams (`100`), caps per-order SSE replay streams (`MAXLEN ~ 50`, `2 h` TTL) and `riders:history_queue` (`LTRIM` max `2000`), logs `maxmemory-policy` at boot (warning if not `noeviction`), and self-heals GEO/lastseen/active orders + offers cache from PostgreSQL after key eviction or restart.
+3. **Render Docker Web Service (`plan: free`)**: Binds `0.0.0.0:$PORT` (injected by Render, default `3000`), emits direct SSE anti-buffering headers without Caddy (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`), and sets `NODE_OPTIONS=--max-old-space-size=300` (measured **`110–113 MB` avg / `117 MB` peak process RSS** and **`~90.4 MiB` peak container memory** during the 100-rider/300-order simulation, safely inside the `512 MB` container ceiling).
+4. **Keep-warm**: Add an UptimeRobot HTTP check on `https://<service>.onrender.com/health` every 5 minutes.
+
+### Known Limits on Free Tiers
+- **Idle spin-down & SSE drops**: Render's free Web Service sleeps after ~15 minutes without inbound HTTP traffic (cold wake takes ~20–50 s) and terminates long-lived SSE connections on sleep/restart. UptimeRobot every 5 min mitigates idle sleep (within monthly free instance hours), while reconnects use `Last-Event-ID`.
+- **Neon cold-start latency & connection cap**: Neon's free tier scales compute to zero after 5 minutes of inactivity (~1–3 s wake latency on the first query) and enforces strict concurrent connection limits (`PG_POOL_MAX=8` keeps headroom).
+- **25 MB volatile Redis**: Render Key Value free tier provides 25 MB RAM with no disk persistence and may evict keys if overloaded or restarted. PostgreSQL remains authoritative for all orders, offers, capacity slots, and rider online flags; active riders automatically re-populate Redis GEO/state on their next 5 s ping.
