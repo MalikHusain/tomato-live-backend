@@ -584,9 +584,9 @@ describe('Phase 7: AI Support & Delay Classification', () => {
         last_error_kind: 'no_api_key',
       });
 
-      // 2) Configured GeminiProvider request format + preserved rawParts on tool loop
+      // 2) Configured GeminiProvider request format + preserved rawParts on tool loop (3.5-flash-lite)
       config.LLM_API_KEY = 'AIzaSyFakeSecretTestKey1234567890';
-      config.LLM_MODEL = 'gemini-2.5-flash';
+      config.LLM_MODEL = 'gemini-3.5-flash-lite';
       const gemini = new GeminiProvider();
 
       const capturedCalls: Array<{
@@ -649,14 +649,15 @@ describe('Phase 7: AI Support & Delay Classification', () => {
       );
       expect(toolResp.type).toBe('tool_calls');
       expect(capturedCalls[0].url).toBe(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
       );
       expect(capturedCalls[0].url).not.toContain('key=');
       expect(capturedCalls[0].headers['x-goog-api-key']).toBe(config.LLM_API_KEY);
       expect(capturedCalls[0].body.generationConfig).toMatchObject({
         maxOutputTokens: 1024,
-        thinkingConfig: { thinkingBudget: 0 },
+        thinkingConfig: { thinkingLevel: 'LOW' },
       });
+      expect(capturedCalls[0].body.generationConfig).not.toHaveProperty('temperature');
       const decls = (
         capturedCalls[0].body.tools as Array<{ functionDeclarations: Array<Record<string, unknown>> }>
       )[0].functionDeclarations;

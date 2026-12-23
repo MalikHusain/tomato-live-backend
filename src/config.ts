@@ -69,7 +69,7 @@ const envSchema = z
     DISPATCH_EXCLUSION_COOLDOWN_SECONDS: z.coerce.number().nonnegative().default(5),
 
     LLM_API_KEY: z.string().optional().default(''),
-    LLM_MODEL: z.string().default('gemini-2.5-flash'),
+    LLM_MODEL: z.string().default('gemini-3.5-flash-lite'),
 
     DELAY_PAYMENT_THRESHOLD_SEC: z.coerce.number().positive().default(180),
     DELAY_PREP_THRESHOLD_SEC: z.coerce.number().positive().default(600),

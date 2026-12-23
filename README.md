@@ -125,7 +125,7 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `LOW_RESOURCE_MODE` | `false` | Optional mode for tiny hosts (`warn` logging, slower periodic sweepers, in-process rate buckets, smaller PG/BullMQ concurrency); **off in production** |
 | `OVERLOAD_LAG_THRESHOLD_MS` | `500` (`250` in low-resource) | Event-loop lag ceiling above which non-critical `/api/support/*` & `/api/admin/*` routes return `503 OVERLOAD` (`Retry-After: 2`); `0` disables |
 | `LLM_API_KEY` | `""` | Optional Gemini API key; when empty/failing, deterministic fallback handles support queries |
-| `LLM_MODEL` | `gemini-2.5-flash` | Gemini model ID for REST `generateContent` tool calling (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.5-pro`, `gemini-2.0-flash`) |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID for REST `generateContent` tool calling (`gemini-3.5-flash-lite`, `gemini-2.5-flash-lite`, `gemini-2.5-pro`) |
 | `DELAY_PAYMENT_THRESHOLD_SEC` | `180` | `created_at -> paid_at` delay threshold |
 | `DELAY_PREP_THRESHOLD_SEC` | `600` | `accepted_at -> ready_at` prep threshold |
 | `DELAY_NO_RIDER_THRESHOLD_SEC` | `180` | `ready_at -> assigned_at` threshold when no rider accepted |
@@ -360,7 +360,7 @@ data: {"order_id":"...","status":"DELIVERED","at":"2026-12-21T10:30:00.000Z"}
 
 - **Tool-calling loop**: Uses `LlmProvider` (`GeminiProvider` via `x-goog-api-key` header + `LLM_MODEL`, 8 s timeout, max 4 iterations) over 5 ownership-enforced tools: `get_latest_order_for_customer`, `get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `get_delay_analysis`.
 - **LLM Diagnostics (`GET /api/admin/metrics`)**: Exposes `llm_status` (`configured`, `model`, `calls`, `failures`, `last_ok_at`, `last_error_kind`, `last_error_detail` sanitized & capped at 200 chars — never logging keys or prompts) and `event_loop_lag` (`current_ms`, `smoothed_ms`, `p50_ms`, `p95_ms`, `max_ms`).
-- **Valid `LLM_MODEL` values**: Use current Google AI Studio Gemini REST model IDs such as `gemini-2.5-flash` (default, fast + tool calling), `gemini-2.5-flash-lite`, `gemini-2.5-pro`, or `gemini-2.0-flash` (older `gemini-1.5-*` models may return 404).
+- **Valid `LLM_MODEL` values**: Use current Google AI Studio Gemini REST model IDs such as `gemini-3.5-flash-lite` (default; `gemini-2.5-flash` is retired for new keys), `gemini-2.5-flash-lite`, or `gemini-2.5-pro`.
 - **Order resolution & prompt safety**: If `order_id` is omitted, extracts a UUID from `question` if present, else resolves to the customer's latest active order (or latest order). Missing and foreign orders both return `"I can't find that order."`. Order/item text is treated strictly as untrusted data.
 - **Grounding & source reporting**: Response includes `"grounded": true` and `"source": "llm" | "fallback"`. Any non-negated status or numeric ETA mismatch in an LLM reply is replaced by the deterministic template.
 - **Deterministic fallback**: Runs automatically when `LLM_API_KEY` is unset or on provider error/timeout (`"source": "fallback"`). Verify live Gemini + `llm_status` with `bash deploy/live-ai-check.sh "$BASE" --admin-token "$ADMIN_TOK"`.
@@ -374,7 +374,7 @@ curl -sS -X POST "$BASE/api/support/ask" \
 
 ### Running One Real Gemini Call Locally
 ```bash
-LLM_API_KEY=your_gemini_api_key LLM_MODEL=gemini-2.5-flash npm run dev
+LLM_API_KEY=your_gemini_api_key LLM_MODEL=gemini-3.5-flash-lite npm run dev
 ```
 
 ### Delay Classifier Reasons (`src/modules/support/delay.ts`)

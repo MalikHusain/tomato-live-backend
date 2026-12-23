@@ -114,12 +114,17 @@ export class GeminiProvider implements LlmProvider {
 
     const modelLower = config.LLM_MODEL.toLowerCase();
     const generationConfig: Record<string, unknown> = {
-      temperature: 0.1,
       maxOutputTokens: 1024,
     };
-    // Disable thinking tokens on 2.5 Flash/Lite so tool/text output never starves under token budget
-    if (modelLower.includes('2.5') && !modelLower.includes('pro')) {
-      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    if (modelLower.includes('3.')) {
+      // Gemini 3/3.5 uses thinkingLevel (thinkingBudget/temperature are deprecated on 3.5-flash-lite)
+      generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+    } else {
+      generationConfig.temperature = 0.1;
+      // Disable thinking tokens on 2.5 Flash/Lite so tool/text output never starves under token budget
+      if (modelLower.includes('2.5') && !modelLower.includes('pro')) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
     }
 
     const body: Record<string, unknown> = {

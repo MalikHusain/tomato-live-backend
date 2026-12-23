@@ -105,7 +105,7 @@ MOCK_AUTO_PAY=false
 
 # AI Support (Gemini tool-calling via x-goog-api-key header)
 LLM_API_KEY=<YOUR_GEMINI_API_KEY>
-LLM_MODEL=gemini-2.5-flash
+LLM_MODEL=gemini-3.5-flash-lite
 
 # Optional bonuses (all enabled by default)
 RATE_LIMIT_ENABLED=true
