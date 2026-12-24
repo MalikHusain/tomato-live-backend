@@ -477,4 +477,133 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
       )
     ).toThrow();
   });
+
+  it('blocks unauthenticated admin self-registration and enforces admin-only creation via POST /api/admin/users or ADMIN_BOOTSTRAP_TOKEN', async () => {
+    const prevBootstrap = config.ADMIN_BOOTSTRAP_TOKEN;
+    try {
+      // 1) Self-registration of customer/restaurant/rider works, but role='admin' returns 403 when ADMIN_BOOTSTRAP_TOKEN is unset
+      config.ADMIN_BOOTSTRAP_TOKEN = '';
+      const riderReg = await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: {
+          role: 'rider',
+          name: 'ValidRider',
+          email: `valid-rider-${Date.now()}@example.com`,
+          password: 'password123',
+        },
+      });
+      expect(riderReg.statusCode).toBe(201);
+      expect(riderReg.json().user.role).toBe('rider');
+
+      const restReg = await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: {
+          role: 'restaurant',
+          name: 'ValidRest',
+          email: `valid-rest-${Date.now()}@example.com`,
+          password: 'password123',
+        },
+      });
+      expect(restReg.statusCode).toBe(201);
+      expect(restReg.json().user.role).toBe('restaurant');
+
+      const deniedNoEnv = await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        payload: {
+          role: 'admin',
+          name: 'Attacker',
+          email: `attacker1-${Date.now()}@example.com`,
+          password: 'password123',
+        },
+      });
+      expect(deniedNoEnv.statusCode).toBe(403);
+      expect(deniedNoEnv.json().error.code).toBe('FORBIDDEN');
+
+      // 2) Even with ADMIN_BOOTSTRAP_TOKEN set, missing or mismatched header returns 403
+      config.ADMIN_BOOTSTRAP_TOKEN = 'bootstrap_secret_token_32chars_min';
+      const deniedWrongHdr = await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        headers: { 'x-admin-bootstrap-token': 'wrong-token' },
+        payload: {
+          role: 'admin',
+          name: 'Attacker2',
+          email: `attacker2-${Date.now()}@example.com`,
+          password: 'password123',
+        },
+      });
+      expect(deniedWrongHdr.statusCode).toBe(403);
+
+      // 3) Matching X-Admin-Bootstrap-Token creates the initial admin
+      const bootstrapEmail = `boot-admin-${Date.now()}@example.com`;
+      const bootOk = await app.inject({
+        method: 'POST',
+        url: '/api/auth/register',
+        headers: { 'x-admin-bootstrap-token': config.ADMIN_BOOTSTRAP_TOKEN },
+        payload: {
+          role: 'admin',
+          name: 'BootAdmin',
+          email: bootstrapEmail,
+          password: 'password123',
+        },
+      });
+      expect(bootOk.statusCode).toBe(201);
+      expect(bootOk.json().user.role).toBe('admin');
+      const bootAdminToken = bootOk.json().token as string;
+
+      // 4) POST /api/admin/users rejects unauth (401) & non-admin roles (403)
+      const unauthAdminUsers = await app.inject({
+        method: 'POST',
+        url: '/api/admin/users',
+        payload: {
+          role: 'admin',
+          name: 'NoAuthAdmin',
+          email: `unauth-adm-${Date.now()}@example.com`,
+          password: 'password123',
+        },
+      });
+      expect(unauthAdminUsers.statusCode).toBe(401);
+
+      const riderForbidden = await app.inject({
+        method: 'POST',
+        url: '/api/admin/users',
+        headers: { authorization: `Bearer ${riderReg.json().token}` },
+        payload: {
+          role: 'admin',
+          name: 'RiderEscalation',
+          email: `esc-adm-${Date.now()}@example.com`,
+          password: 'password123',
+        },
+      });
+      expect(riderForbidden.statusCode).toBe(403);
+      expect(riderForbidden.json().error.code).toBe('FORBIDDEN');
+
+      // 5) Existing admin can create another admin via POST /api/admin/users
+      const createdAdmin = await app.inject({
+        method: 'POST',
+        url: '/api/admin/users',
+        headers: { authorization: `Bearer ${bootAdminToken}` },
+        payload: {
+          role: 'admin',
+          name: 'SecondAdmin',
+          email: `second-adm-${Date.now()}@example.com`,
+          password: 'password123',
+        },
+      });
+      expect(createdAdmin.statusCode).toBe(201);
+      expect(createdAdmin.json().user.role).toBe('admin');
+
+      const metricsCheck = await app.inject({
+        method: 'GET',
+        url: '/api/admin/metrics',
+        headers: { authorization: `Bearer ${createdAdmin.json().token}` },
+      });
+      expect(metricsCheck.statusCode).toBe(200);
+    } finally {
+      config.ADMIN_BOOTSTRAP_TOKEN = prevBootstrap;
+    }
+  });
 });

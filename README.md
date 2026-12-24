@@ -112,6 +112,7 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `REDIS_HISTORY_MAXLEN` | `2000` | Max queued GPS pings in `riders:history_queue` before trimming (1 h TTL) |
 | `JWT_SECRET` | dev default in non-prod | **Required in production**: non-default secret ≥ 32 chars |
 | `JWT_EXPIRES_IN` | `7d` | JWT expiry (`jsonwebtoken` duration) |
+| `ADMIN_BOOTSTRAP_TOKEN` | `""` | Optional secret; when non-empty, permits `role: "admin"` on `POST /api/auth/register` only with matching `X-Admin-Bootstrap-Token` header |
 | `EVAL_ENABLED` | `false` | Enables `POST /api/eval/actors` when `true` (`404` otherwise) |
 | `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` (dev/test) | **Required explicitly in production** (`whsec_aiopen_r2_test` on grading deployments) |
 | `MOCK_AUTO_PAY` | `false` | Automatically triggers internal signed mock payment after order creation |
@@ -145,7 +146,7 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | Route | Unauth | `customer` | `restaurant` | `rider` | `admin` |
 |---|---|---|---|---|---|
 | `GET /health`, `GET /docs` | Yes | Yes | Yes | Yes | Yes |
-| `POST /api/auth/register`, `/login` | Yes | Yes | Yes | Yes | Yes |
+| `POST /api/auth/register`, `/login` | Yes (`customer`, `restaurant`, `rider`; `403` on self-registered `admin` unless `X-Admin-Bootstrap-Token` matches `ADMIN_BOOTSTRAP_TOKEN`) | Yes | Yes | Yes | Admin via `/api/admin/users` or bootstrap |
 | `POST /api/eval/actors` (`EVAL_ENABLED=true`) | Yes | Yes | Yes | Yes | Yes |
 | `POST /api/payments/webhook` (HMAC signed) | Yes | — | — | — | — |
 | `POST /api/orders` | 401 | Own | 403 | 403 | 403 |
@@ -157,7 +158,7 @@ npm run dev               # hot-reload API + workers on http://127.0.0.1:3000
 | `GET /api/riders/:id/offers`, `POST .../accept`, `.../reject` | 401 | 403 | 403 | Self (`:id`) | 403 |
 | `GET /api/orders/:id/track` (SSE; Bearer or `?token=`) | 401 | Own | Own | Assigned | Any |
 | `POST /api/support/ask` | 401 | Own | 403 | 403 | Any |
-| `GET /api/admin/*`, `POST /api/support/classify` | 401 | 403 | 403 | 403 | Any |
+| `GET /api/admin/*`, `POST /api/admin/users`, `POST /api/support/classify` | 401 | 403 | 403 | 403 | Any |
 
 ---
 
@@ -310,6 +311,11 @@ curl -sS -X POST "$BASE/api/riders/$RIDER_ID/offers/$OFFER_ID/reject" -H "Author
 
 ### Admin & Ops
 ```bash
+# Create an admin (or any role) using an existing admin token
+curl -sS -X POST "$BASE/api/admin/users" \
+  -H "Authorization: Bearer $ADMIN_TOK" -H "Content-Type: application/json" \
+  -d '{"role":"admin","name":"Ops Admin","email":"ops@example.com","password":"strongpassword"}'
+
 curl -sS "$BASE/api/admin/invariants" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS "$BASE/api/admin/riders/nearby?lat=12.9716&lng=77.5946&radius=5" -H "Authorization: Bearer $ADMIN_TOK"
 curl -sS "$BASE/api/admin/delays" -H "Authorization: Bearer $ADMIN_TOK"
