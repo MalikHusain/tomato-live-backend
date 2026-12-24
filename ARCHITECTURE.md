@@ -51,7 +51,7 @@ One TypeScript codebase deploys either as a single combined process (`ROLE=all`)
 - `rider:<id>:active_orders` (`SET`) — active `orderId`s triggering live location fan-out
 - `riders:history_queue` (`LIST`) — batched GPS buffer drained every 5 s to Postgres
 - `order:events:<orderId>` (`PUBSUB`) — cross-instance realtime order channel
-- `order:stream:<orderId>` (`STREAM`, `MAXLEN ~100`, 24 h TTL) — SSE `Last-Event-ID` replay log
+- `order:stream:<orderId>` (`STREAM`, `MAXLEN ~50`, 2 h TTL) — SSE `Last-Event-ID` replay log
 - `order:<orderId>:eta` (`HASH`) — cached `eta_seconds`, `eta_at`, `eta_state`, `updated_at_ms`
 - `${BULLMQ_PREFIX}:tomato-dispatch` & `tomato-offer-expiry` — BullMQ queues (`appendonly yes`, `noeviction`)
 

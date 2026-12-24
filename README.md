@@ -213,7 +213,7 @@ Every error response (including validation, `404`, `413`, `500`, auth, and SSE s
 
 ## API Reference & `curl` Examples
 
-Assume `BASE="http://localhost:3000"` (or `https://<YOUR_LIVE_HOST>`).
+Assume `BASE="https://172.198.76.251.sslip.io"` (or `http://localhost:3000` locally).
 
 ### Health & Docs
 ```bash
@@ -324,7 +324,7 @@ curl -sS -X POST "$BASE/api/support/classify" \
 ## Live SSE Tracking Contract (`GET /api/orders/:id/track`)
 
 - **Auth**: `Authorization: Bearer <JWT>` **or** `?token=<JWT>` (for browser `EventSource`). Errors return standard JSON before headers hijack.
-- **Reconnect Replay**: Send `Last-Event-ID` (or `?lastEventId=`) backed by Redis Stream (`MAXLEN ~100`, 24 h TTL).
+- **Reconnect Replay**: Send `Last-Event-ID` (or `?lastEventId=`) backed by Redis Stream (`MAXLEN ~50` / `REDIS_STREAM_MAXLEN`, 2 h TTL / `REDIS_STREAM_TTL_SECONDS=7200`).
 - **Keepalive & Proxy Buffering**: Emits `: ping` every 15 s; sets `X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`; `Caddyfile` disables buffering (`flush_interval -1`).
 - **Throttling & Terminal Close**: `location` events throttle to ≤1/s per order. On `DELIVERED`/`CANCELLED`, emits terminal `delivered`/`cancelled` event and closes.
 
