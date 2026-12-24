@@ -85,7 +85,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       reply.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       reply.header(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, Idempotency-Key, X-Signature, Last-Event-ID, X-Request-Id'
+        'Content-Type, Authorization, Idempotency-Key, X-Signature, X-Admin-Bootstrap-Token, Last-Event-ID, X-Request-Id'
       );
       reply.header(
         'Access-Control-Expose-Headers',

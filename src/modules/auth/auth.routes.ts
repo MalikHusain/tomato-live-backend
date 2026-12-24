@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { coordsSchema, errorResponseSchema, latSchema, lngSchema } from '../../c
 import { config } from '../../config';
 import { getUserProfile, loginUser, registerUser, seedEvalActors } from './auth.service';
 
-const registerBodySchema = z.object({
+export const registerBodySchema = z.object({
   role: z.enum(ROLES),
   name: z.string().min(1).max(120),
   email: z.string().email(),
@@ -22,7 +23,7 @@ const loginBodySchema = z.object({
   password: z.string().min(1),
 });
 
-const authResponseSchema = z.object({
+export const authResponseSchema = z.object({
   user: z.object({
     id: z.string().uuid(),
     role: z.enum(ROLES),
@@ -79,16 +80,32 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     {
       schema: {
         tags: ['Auth'],
-        summary: 'Register a new user account',
+        summary: 'Register a customer, restaurant, or rider account (admin requires admin API or bootstrap token)',
         body: registerBodySchema,
         response: {
           201: authResponseSchema,
           400: errorResponseSchema,
+          403: errorResponseSchema,
           409: errorResponseSchema,
         },
       },
     },
     async (request, reply) => {
+      if (request.body.role === 'admin') {
+        const expected = config.ADMIN_BOOTSTRAP_TOKEN.trim();
+        const rawHdr = request.headers['x-admin-bootstrap-token'];
+        const provided = typeof rawHdr === 'string' ? rawHdr.trim() : '';
+        const expectedBuf = Buffer.from(expected, 'utf8');
+        const providedBuf = Buffer.from(provided, 'utf8');
+        const validBootstrap =
+          expectedBuf.length > 0 &&
+          providedBuf.length === expectedBuf.length &&
+          crypto.timingSafeEqual(expectedBuf, providedBuf);
+
+        if (!validBootstrap) {
+          throw new AppError(403, 'FORBIDDEN', 'Self-registration as admin is not permitted');
+        }
+      }
       const result = await registerUser(request.body);
       return reply.status(201).send(result);
     }

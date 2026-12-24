@@ -54,6 +54,7 @@ const envSchema = z
 
     JWT_SECRET: z.string().optional(),
     JWT_EXPIRES_IN: z.string().default('7d'),
+    ADMIN_BOOTSTRAP_TOKEN: z.string().optional().default(''),
 
     EVAL_ENABLED: boolFlag,
     WEBHOOK_SECRET: z.string().optional(),

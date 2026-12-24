@@ -10,6 +10,8 @@ import {
 import { errorResponseSchema } from '../../common/schemas';
 import { config } from '../../config';
 import { pool } from '../../db/pool';
+import { authResponseSchema, registerBodySchema } from '../auth/auth.routes';
+import { registerUser } from '../auth/auth.service';
 import { getDispatchQueueCounts, getSystemInvariants } from '../dispatch/dispatch.service';
 import { getAdminSurgeSnapshot } from '../dispatch/surge.service';
 
@@ -159,6 +161,30 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
           config.LLM_MODEL
         ),
       };
+    }
+  );
+
+  typed.post(
+    '/api/admin/users',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['Admin'],
+        summary: 'Create a user account of any role including admin (existing admin only)',
+        security: [{ bearerAuth: [] }],
+        body: registerBodySchema,
+        response: {
+          201: authResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+          409: errorResponseSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const result = await registerUser(request.body);
+      return reply.status(201).send(result);
     }
   );
 }
