@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, isNonCriticalSheddablePath } from '../src/app';
 import { signToken, verifyToken } from '../src/common/auth';
-import { setEventLoopLagOverrideForTest } from '../src/common/metrics';
+import { getCurrentEventLoopLagMs, setEventLoopLagOverrideForTest, stopEventLoopMonitor } from '../src/common/metrics';
 import { config, loadConfig } from '../src/config';
 import { runMigrations } from '../src/db/migrate';
 import { closePool, pool, buildPoolConfig, connectWithRetry } from '../src/db/pool';
@@ -388,6 +388,9 @@ describe('Phase 1: Foundation, Auth, Docs, Eval Actors', () => {
       setEventLoopLagOverrideForTest(null);
       config.OVERLOAD_LAG_THRESHOLD_MS = prevThreshold;
     }
+
+    stopEventLoopMonitor();
+    expect(getCurrentEventLoopLagMs()).toBe(0);
   });
 
   it('cached HS256 verification rejects forged/expired/alg-none/wrong-role/missing-sub/malformed/wrong-secret JWTs and never extends cache past exp', async () => {

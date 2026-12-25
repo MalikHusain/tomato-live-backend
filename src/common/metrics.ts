@@ -65,6 +65,8 @@ export function stopEventLoopMonitor(): void {
     elMonitor.disable();
     elStarted = false;
   }
+  currentLagMs = 0;
+  smoothedLagMs = 0;
 }
 
 let lagOverrideForTestMs: number | null = null;
